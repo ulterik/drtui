@@ -79,7 +79,9 @@ internal static class PlanConfiguration
             if (key == ConsoleKey.Enter)
             {
                 var field = rows[selected].Field!;
-                Edit(field, environment);
+                if (PlanSetupWizard.IsCloudflareSelectionField(field))
+                    await PlanSetupWizard.ConfigureCloudflareFieldAsync(session, field, environment);
+                else Edit(field, environment);
                 checks = field.Label.EndsWith(" / AWS profile", StringComparison.Ordinal)
                     ? await RecheckAsync(session, environment) : session.CheckWithCachedProfiles(checks);
             }

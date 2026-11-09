@@ -122,6 +122,16 @@ them. The primary plan checks Cloudflare ID lengths, HTTPS R2 endpoint shape,
 exact S3 object URI shape, and SHA-256 syntax. These checks do not prove that
 the account, backup, or checksum is correct remotely.
 
+For `coolify_state_sha256`, first set `coolify_state_uri` to the exact immutable
+R2 backup object. Get that object's SHA-256 from the backup job's trusted
+inventory or upload record, confirming the object key matches. If you have
+downloaded the exact file, PowerShell can calculate its digest with
+`(Get-FileHash -LiteralPath 'C:\path\to\coolify-state-backup.tar.zst' -Algorithm SHA256).Hash`;
+compare it with the digest recorded by the trusted backup process. A hash
+calculated only from an unverified download does not establish trust. If the
+backup record is missing, ask the backup operator or rerun the inventory step;
+do not guess a value. The example contains no real backup URI or checksum.
+
 The primary plan **does not use Terraform or AWS**. The hosting chooser includes
 Cloudflare Containers/Sandbox (`cf`), Hetzner (`hcloud`), DigitalOcean (`doctl`),
 and other Linux/VPS providers. Cloudflare's Containers/Sandbox provides Linux
@@ -142,6 +152,25 @@ get vendor-install guidance. Authentication offers confirmed interactive
 `hcloud context create drtui-recovery`, or `doctl auth init` as applicable.
 Login credentials are managed by those vendors' CLIs, outside the plan. No
 server, backup object, DNS record, or tunnel is changed by setup.
+
+Cloudflare account settings use `cf auth whoami` to reuse an existing CLI login.
+When credentials are missing or expired, setup offers `cf auth login` before
+listing accessible accounts by name and ID. Choose the recovery account and
+Secrets Store account independently; neither is guessed or overwritten on a
+failed lookup. The settings editor uses the same picker and prioritizes its
+current value. If the CLI is unavailable, discovery fails, or no accounts are
+accessible, setup reports the problem and offers manual ID entry, retry, or skip.
+Only the selected public account ID is saved in drafts, not CLI credentials.
+Account discovery does not verify recovery permissions or secret access.
+
+The `cloudflare_zone_id` setting uses the same login flow and a DNS zone picker
+instead of requiring a pasted ID. Setup runs paginated `cf zones list` queries
+scoped to `cloudflare_account_id` (the recovery account, not the Secrets Store
+account). Choose the domain whose DNS records the recovery plan will update;
+setup saves its zone ID. Existing selections are prioritized. Missing account
+configuration, unavailable CLI, inaccessible zones, and discovery failures
+offer manual entry, retry, or skip without replacing the current value.
+Zone discovery is read-only and does not verify permission to change DNS.
 
 For the bootstrap `CLOUDFLARE_API_TOKEN`, setup accepts masked input for the
 current process only. It never writes the token to disk or GitHub. `cf` browser

@@ -135,6 +135,22 @@ public class PlanSetupWizardTests
     }
 
     [Fact]
+    public void CoolifyChecksumSetupGuidanceExplainsTrustedSourceAndLocalHashCommand()
+    {
+        var session = Example();
+        var field = PlanSetup.From(session, session.Check(_ => true)).Inputs
+            .Single(input => input.Label == "coolify_state_sha256");
+
+        Assert.Contains("exact object in coolify_state_uri", field.Description);
+        Assert.Contains("trusted inventory", field.Description);
+        Assert.Contains("Get-FileHash", field.Description);
+        Assert.Contains("unverified download alone does not establish trust", field.Description);
+        Assert.Contains(PlanSetupWizard.Tasks(session, session.Check(_ => true)),
+            task => task.Label == "coolify_state_sha256" &&
+                task.Guidance == field.Description);
+    }
+
+    [Fact]
     public void DraftRoundTripPreservesPublicEditsVaultSettingsAndHostingWithoutChangingTemplate()
     {
         var session = Example();

@@ -37,6 +37,20 @@ hardcoded application behavior.
   `setup <plan>` and `s` in configuration are optional shortcuts. Missing
   requirements are prioritized and explained, with validated input prompts,
   required-only installer options, and confirmed vendor-CLI login actions.
+- Implemented: Cloudflare account fields use `cf auth whoami` to reuse valid
+  CLI authentication or offer confirmed browser login before account selection.
+  Both guided setup and settings list validated account names/IDs, prioritize
+  the current value, and save only the explicitly selected public ID. Recovery
+  and Secrets Store accounts can differ. Missing CLI, failed discovery, and
+  empty account lists explicitly offer manual entry, retry, or skip without
+  overwriting existing values. CLI OAuth credentials remain outside drafts;
+  the scoped bootstrap API token is still a separate requirement.
+- Implemented: `cloudflare_zone_id` uses the same login-first picker in guided
+  setup and settings. Paginated `cf zones list` discovery is scoped to the
+  selected recovery account, validates ownership, and offers domain names/IDs
+  for explicit selection. The Secrets Store account is not used for DNS.
+  Failures reject partial results and retain manual entry, retry, and skip;
+  zone selection persists in drafts without changing DNS.
 - Implemented: manual CLI installation guidance uses a separate, width-aware
   panel with distinct instruction/URL paragraphs. Installer return prompts use
   one static Enter/Esc/Q footer, not a repeatedly rendered single-choice menu

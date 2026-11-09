@@ -37,7 +37,14 @@ inputs:
     pattern: '^s3://[^/\s]+/[^\s]+$'
   coolify_state_sha256:
     type: string
-    description: Expected SHA-256 from the trusted backup inventory.
+    description: >-
+      SHA-256 of exact object in coolify_state_uri. Set the immutable R2 URI
+      first (not latest), then copy its digest from the backup job's trusted
+      inventory/upload record. To hash a downloaded file in PowerShell, run
+      (Get-FileHash -LiteralPath 'C:\path\to\coolify-state-backup.tar.zst'
+      -Algorithm SHA256).Hash and compare it with the recorded digest. Enter
+      64 hex characters only. If no trusted digest exists, ask the backup
+      operator; hashing an unverified download alone does not establish trust.
     required: true
     pattern: '^[a-fA-F0-9]{64}$'
   recovery_manifest_uri:
@@ -47,7 +54,12 @@ inputs:
     pattern: '^s3://[^/\s]+/[^\s]+$'
   recovery_manifest_sha256:
     type: string
-    description: Expected SHA-256 of the recovery manifest from the trusted backup inventory.
+    description: >-
+      SHA-256 for the exact recovery manifest object in recovery_manifest_uri.
+      Get its digest from the trusted backup job/inventory record and confirm
+      the object key matches. Enter only the 64 hexadecimal characters. If the
+      record is missing, ask the backup operator; a digest calculated only
+      from an unverified download does not establish trust.
     required: true
     pattern: '^[a-fA-F0-9]{64}$'
   cloudflare_account_id:

@@ -182,6 +182,24 @@ optional bounded-time `pattern` validation. Invalid entries are rejected before
 being saved. Setup prompts are reusable across plans, not keyed to the primary
 plan ID. Missing tokens can be entered masked for the current process only.
 CLI login and local syntactic validation never imply remote recovery readiness.
+Cloudflare account fields in guided setup and the settings editor discover
+accounts using `cf auth whoami`. Missing/expired CLI credentials offer a
+confirmed browser login before discovery is retried. Account names and IDs
+are validated and presented for explicit selection, prioritizing an existing
+field value; recovery and Secrets Store accounts remain independent.
+Discovery and login exclude the bootstrap `CLOUDFLARE_API_TOKEN` from the child
+process environment so both use the same vendor-managed CLI credentials.
+The token remains available to the parent process for the separate Secrets
+Store bootstrap requirement. CLI/network/response failures are reported without
+echoing raw CLI output, and manual ID entry, retry, and skip remain available.
+Only the chosen public ID is saved; failed discovery never changes a field.
+The `cloudflare_zone_id` field shares that picker/login flow. Zone discovery
+uses `cf zones list --account-id <recovery-account> --page <n> --per-page 50`,
+reading every page and validating zone IDs, names, and account ownership.
+It requires the recovery account input, never substituting the independently
+configured Secrets Store account. Repeated pages, malformed output, or later-page
+failures reject the entire discovery result rather than offering a partial list.
+Only explicit selection saves the public zone ID, and discovery never changes DNS.
 The wizard displays missing configuration items with their reasons, separately
 from target-compatibility and unimplemented-execution blockers. An incompatible
 hosting workflow does not suppress unrelated setup. Input references exclusive

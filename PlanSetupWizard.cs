@@ -80,15 +80,98 @@ internal static class PlanSetupWizard
             "doctl" => ["auth", "init"],
             _ => throw new InvalidOperationException("No verified automated login for this CLI; follow the vendor's instructions.")
         };
-        var command = OperatingSystem.IsWindows() && tool == "cf"
-            ? new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"))
-            : new ProcessStartInfo(tool);
+        if (tool == "cf") return CloudflareAccounts.Command(arguments);
+        var command = new ProcessStartInfo(tool);
         command.UseShellExecute = false;
-        if (OperatingSystem.IsWindows() && tool == "cf")
-            foreach (var argument in new[] { "/d", "/c", "cf" }) command.ArgumentList.Add(argument);
         foreach (var argument in arguments) command.ArgumentList.Add(argument);
-        if (tool == "cf") command.Environment.Remove("CLOUDFLARE_API_TOKEN");
         return command;
+    }
+
+    internal static bool IsCloudflareSelectionField(SetupField field) =>
+        field.Label is "cloudflare_account_id" or "cloudflare_zone_id" ||
+        field.Label.EndsWith(" / Cloudflare account ID", StringComparison.Ordinal);
+
+    internal static async Task ConfigureCloudflareFieldAsync(Session session, SetupField field, DrEnvironment environment,
+        CloudflareAccounts? accounts = null, Func<string, bool>? toolExists = null, Func<string, Task>? login = null)
+    {
+        accounts ??= new CloudflareAccounts();
+        toolExists ??= Session.ToolExists;
+        login ??= LoginAsync;
+        var isZone = field.Label == "cloudflare_zone_id";
+        var resource = isZone ? "zone" : "account";
+        var manual = $"Enter {resource} ID manually";
+        const string skip = "Keep current value / skip for now";
+        const string retry = "Retry CLI discovery";
+        while (true)
+        {
+            IReadOnlyList<(string Id, string Name)> discovered = [];
+            try
+            {
+                if (!toolExists("cf"))
+                    AnsiConsole.WriteLine($"cf is not installed or not on PATH. Install it to sign in and discover your Cloudflare {resource}s.");
+                else
+                {
+                    string? recoveryAccount = null;
+                    if (isZone)
+                    {
+                        if (!session.Inputs.TryGetValue("cloudflare_account_id", out var rawAccount) ||
+                            Session.ValidateInput("string", true, rawAccount) is not null ||
+                            Session.ValidateCloudflareAccountId(recoveryAccount = JsonSerializer.Deserialize<string>(rawAccount)!) is not null)
+                            throw new InvalidDataException("Choose a valid recovery Cloudflare account before discovering zones. The Secrets Store account is not used for DNS.");
+                    }
+                    var identity = await accounts.DiscoverAsync();
+                    if (!identity.Authenticated)
+                    {
+                        AnsiConsole.WriteLine($"Cloudflare CLI credentials are missing or expired. Sign in before choosing a {resource}.");
+                        if (AnsiConsole.Confirm("Start cf's browser login? Credentials stay outside the plan.", true))
+                        {
+                            await login("cf");
+                            identity = await accounts.DiscoverAsync();
+                            if (!identity.Authenticated)
+                                throw new InvalidDataException("cf still does not report valid credentials after login.");
+                        }
+                    }
+                    if (identity.Authenticated)
+                    {
+                        if (isZone)
+                        {
+                            AnsiConsole.WriteLine($"Discovering DNS zones in recovery account {recoveryAccount}.");
+                            discovered = (await accounts.DiscoverZonesAsync(recoveryAccount!))
+                                .Select(zone => (zone.Id, zone.Name)).ToArray();
+                        }
+                        else discovered = identity.Accounts.Select(account => (account.Id, account.Name)).ToArray();
+                        if (discovered.Count == 0)
+                            AnsiConsole.WriteLine($"cf returned no accessible {resource}s. Check account membership and permissions; no {resource} was selected.");
+                    }
+                }
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or Win32Exception or OperationCanceledException)
+            {
+                AnsiConsole.MarkupLine($"[red]Cloudflare {resource} discovery failed:[/] {Markup.Escape(error.Message)}");
+                AnsiConsole.WriteLine($"No {resource} value was changed. Retry, enter the ID manually, or skip.");
+            }
+            var choices = discovered.OrderBy(account =>
+                    !string.Equals(account.Id, field.DisplayValue, StringComparison.OrdinalIgnoreCase))
+                .Select(account => $"{account.Name.ReplaceLineEndings(" ")} ({account.Id})").ToArray();
+            var selected = AnsiConsole.Prompt(new SelectionPrompt<string>()
+                .Title($"Cloudflare {resource} for [aqua]{Markup.Escape(field.Label)}[/]")
+                .UseConverter(Markup.Escape)
+                .AddChoices(choices.Concat([manual, retry, skip])));
+            if (selected == retry) continue;
+            if (selected == skip) return;
+            if (selected == manual)
+            {
+                PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                return;
+            }
+            var selectedId = discovered.Single(account =>
+                $"{account.Name.ReplaceLineEndings(" ")} ({account.Id})" == selected).Id;
+            if (ValidateField(session, field, selectedId) is { } issue)
+                throw new InvalidDataException($"The selected Cloudflare {resource} does not satisfy this plan: {issue}");
+            field.Save(PlanConfiguration.Encode(field, selectedId));
+            AnsiConsole.WriteLine($"Cloudflare {resource} selected. Recovery permissions and secret access are not verified.");
+            return;
+        }
     }
 
     internal static async Task<Session> OpenAsync(Session session, DrEnvironment environment)
@@ -157,7 +240,9 @@ internal static class PlanSetupWizard
                         else if (task.Kind == "field")
                         {
                             var field = task.Field!;
-                            PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                            if (IsCloudflareSelectionField(field))
+                                await ConfigureCloudflareFieldAsync(session, field, environment);
+                            else PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
                         }
                         else if (task.Kind == "environment")
                         {
@@ -225,6 +310,11 @@ internal static class PlanSetupWizard
         foreach (var tool in tools)
         {
             if (!Session.ToolExists(tool)) { AnsiConsole.WriteLine($"{tool}: install the required CLI first."); continue; }
+            if (tool == "cf" && (await new CloudflareAccounts().DiscoverAsync()).Authenticated)
+            {
+                AnsiConsole.WriteLine("cf: existing CLI login is valid. Recovery-provider access is not verified.");
+                continue;
+            }
             if (tool is "cf" or "gh" or "hcloud" or "doctl")
             {
                 if (!AnsiConsole.Confirm($"Start {tool}'s interactive login? Vendor-managed credentials stay outside the plan.", false))
