@@ -93,6 +93,11 @@
           "maxLength": 1000,
           "description": "Optional regular expression for local string validation; evaluated with a bounded timeout."
         },
+        "phase": {
+          "enum": ["setup", "recovery"],
+          "default": "setup",
+          "description": "setup inputs are static pilot-light configuration; recovery inputs are resolved per test or failover."
+        },
         "default": true
       }
     },

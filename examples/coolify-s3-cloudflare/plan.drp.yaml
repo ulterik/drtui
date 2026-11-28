@@ -32,11 +32,13 @@ inputs:
     pattern: '^https://[a-fA-F0-9]{32}\.r2\.cloudflarestorage\.com/?$'
   coolify_state_uri:
     type: string
+    phase: recovery
     description: Exact immutable Coolify state backup object in R2; never select latest.
     required: true
     pattern: '^s3://[^/\s]+/[^\s]+$'
   coolify_state_sha256:
     type: string
+    phase: recovery
     description: >-
       SHA-256 of exact object in coolify_state_uri. Set the immutable R2 URI
       first (not latest), then copy its digest from the backup job's trusted
@@ -49,11 +51,13 @@ inputs:
     pattern: '^[a-fA-F0-9]{64}$'
   recovery_manifest_uri:
     type: string
+    phase: recovery
     description: Exact R2 object matching schemas/recovery-manifest.schema.json; declares GitHub revisions and database backup formats.
     required: true
     pattern: '^s3://[^/\s]+/[^\s]+$'
   recovery_manifest_sha256:
     type: string
+    phase: recovery
     description: >-
       SHA-256 for the exact recovery manifest object in recovery_manifest_uri.
       Get its digest from the trusted backup job/inventory record and confirm
@@ -156,9 +160,7 @@ steps:
     timeout: 30s
     with:
       authConfig:
-        method: cloudflare-api-token
-        parameters:
-          tokenEnv: CLOUDFLARE_API_TOKEN
+        method: cloudflare-cli
 
   - id: fetch_secrets
     name: Lease recovery secrets

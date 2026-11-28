@@ -6,14 +6,36 @@ local readiness checks. It does **not** execute recovery steps yet.
 
 ## Getting started
 
-Install the .NET 10 SDK, then from the repository root run:
+Install the .NET 10 SDK, then configure and test your pilot-light plan directly
+from the CLI:
 
-```sh
-dotnet run
+```powershell
+# 1. Configure static pilot-light settings once (interactive or via flags)
+dotnet run -- init --account <cf-account-id> --zone <cf-zone-id> --hosting hetzner --region ash --size cpx31 --image ubuntu-24.04
+
+# 2. Check pilot-light readiness (use --json for scripts/CI)
+dotnet run -- status
+
+# 3. Rehearse and validate the recovery step DAG without mutating infrastructure
+dotnet run -- test --dry-run
+dotnet run -- test --dry-run --to fetch_secrets
+
+# 4. Preview failover or rollback
+dotnet run -- failover --dry-run --set coolify_state_uri=s3://bucket/state.tar.zst --set coolify_state_sha256=<sha256> --set recovery_manifest_uri=s3://bucket/manifest.json --set recovery_manifest_sha256=<sha256>
+dotnet run -- rollback --dry-run
+
+# Optional: open the interactive terminal dashboard
+dotnet run -- ui
 ```
 
-The default plan directory is `examples`. Pass a plan file or a directory of
-plan folders to browse elsewhere:
+Static pilot-light inputs (`phase: setup`, the default) are configured once with
+`init` (setting `--account` also derives `r2_endpoint` and defaults the Secrets
+Store account ID). Per-backup snapshot inputs (`phase: recovery`, such as
+`coolify_state_uri` and `*_sha256`) are resolved at failover time rather than
+blocking initial setup.
+
+The default plan directory for `ui` is `examples`. Pass a plan file or a
+directory of plan folders to browse elsewhere:
 
 ```sh
 dotnet run --project Drtui.csproj -- examples/proxmox-pbs/plan.drp.yaml
@@ -163,6 +185,16 @@ accessible, setup reports the problem and offers manual ID entry, retry, or skip
 Only the selected public account ID is saved in drafts, not CLI credentials.
 Account discovery does not verify recovery permissions or secret access.
 
+For the Coolify/R2 plan, setup lists the existing R2 buckets in the selected
+Cloudflare account and offers to create a bucket by name with your confirmation.
+Choosing either an existing or newly created bucket derives `r2_endpoint` from
+its account ID. For each backup URI, choose the bucket and exact object from the
+`cf` lists; setup saves the resulting `s3://bucket/key` URI. These commands
+reuse `cf`'s existing login and do not read or save its credentials. The state
+and manifest SHA-256 values still must come from the trusted backup
+inventory/upload record: the R2 object listing is not proof of the expected
+content. You can always enter these settings manually, retry discovery, or skip.
+
 The `cloudflare_zone_id` setting uses the same login flow and a DNS zone picker
 instead of requiring a pasted ID. Setup runs paginated `cf zones list` queries
 scoped to `cloudflare_account_id` (the recovery account, not the Secrets Store
@@ -174,10 +206,12 @@ Zone discovery is read-only and does not verify permission to change DNS.
 
 For the bootstrap `CLOUDFLARE_API_TOKEN`, setup accepts masked input for the
 current process only. It never writes the token to disk or GitHub. `cf` browser
-login does not satisfy this separate bootstrap requirement. R2 credentials
-should be read-only for backup objects; DNS/tunnel and Secrets Store permissions
-should be limited to the required account, zone, and secret names. The wizard
-provides guidance, not remote permission or secret-existence verification.
+login does not satisfy this separate bootstrap requirement: the plan's Secrets
+Store provider explicitly requires an API token in this environment variable.
+R2 credentials should be read-only for backup objects; DNS/tunnel and Secrets
+Store permissions should be limited to the required account, zone, and secret
+names. The wizard provides guidance, not remote permission or secret-existence
+verification.
 
 Successful setup actions save a non-secret draft under the current user's
 local application-data directory:

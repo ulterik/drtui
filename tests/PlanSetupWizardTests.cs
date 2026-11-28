@@ -15,20 +15,25 @@ public class PlanSetupWizardTests
         Path.Combine(Root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml")));
 
     [Fact]
-    public void WizardPrioritizesMissingHostingToolsInputsAndMaskedBootstrapAuthentication()
+    public void WizardPrioritizesMissingHostingToolsInputsWithoutRequiringCloudflareApiToken()
     {
         var session = Example();
         var tasks = PlanSetupWizard.Tasks(session, session.Check(_ => false, _ => null));
         Assert.Equal("hosting", tasks[0].Kind);
         Assert.Contains(tasks, task => task.Kind == "tool" && task.Label == "CLI cf");
+        Assert.Contains(tasks, task => task.Kind == "field" && task.Label == "cloudflare_account_id");
         Assert.Contains(tasks, task => task.Kind == "field" && task.Label == "r2_endpoint");
-        Assert.Contains(tasks, task => task.Kind == "environment" && task.Label == "Environment CLOUDFLARE_API_TOKEN");
+        Assert.DoesNotContain(tasks, task => task.Kind == "environment" && task.Label == "Environment CLOUDFLARE_API_TOKEN");
+        Assert.True(Array.FindIndex(tasks.ToArray(), task => task.Label == "cloudflare_account_id") <
+            Array.FindIndex(tasks.ToArray(), task => task.Label == "r2_endpoint"));
+        Assert.DoesNotContain(tasks, task => task.Label is "coolify_state_uri" or "coolify_state_sha256" or "recovery_manifest_uri" or "recovery_manifest_sha256");
+        Assert.Contains(tasks, task => task.Label == "r2_endpoint" &&
+            task.Guidance.Contains("existing or new R2 bucket", StringComparison.Ordinal));
         Assert.DoesNotContain(tasks, task => task.Label.Contains("terraform") || task.Label.Contains("aws"));
         Assert.DoesNotContain(tasks, task => task.Label == "provider host");
         session.Inputs["cloudflare_account_id"] = JsonSerializer.Serialize(new string('a', 32));
-        var updated = PlanSetupWizard.Tasks(session, session.Check(_ => true, _ => "hidden-bootstrap-token"));
+        var updated = PlanSetupWizard.Tasks(session, session.Check(_ => true, _ => null));
         Assert.DoesNotContain(updated, task => task.Label == "cloudflare_account_id" || task.Kind == "environment");
-        Assert.DoesNotContain("hidden-bootstrap-token", string.Join(" ", updated));
     }
 
     [Theory]
@@ -73,7 +78,7 @@ public class PlanSetupWizardTests
         Assert.Contains(tasks, task => task.Kind == "field" && task.Label == "r2_endpoint");
         Assert.DoesNotContain(tasks, task => task.Label.StartsWith("target_", StringComparison.Ordinal));
         Assert.DoesNotContain(tasks, task => task.Label == "target compatibility hosting");
-        Assert.Contains(tasks, task => task.Kind == "environment");
+        Assert.DoesNotContain(tasks, task => task.Kind == "environment");
     }
 
     [Fact]
@@ -145,7 +150,7 @@ public class PlanSetupWizardTests
         Assert.Contains("trusted inventory", field.Description);
         Assert.Contains("Get-FileHash", field.Description);
         Assert.Contains("unverified download alone does not establish trust", field.Description);
-        Assert.Contains(PlanSetupWizard.Tasks(session, session.Check(_ => true)),
+        Assert.Contains(PlanSetupWizard.Tasks(session, session.Check(_ => true), includeRecoveryInputs: true),
             task => task.Label == "coolify_state_sha256" &&
                 task.Guidance == field.Description);
     }
@@ -215,7 +220,7 @@ public class PlanSetupWizardTests
         session.Plan.Inputs.Remove("extra_secret");
         session.Plan.Inputs["apiToken"] = JsonNode.Parse("""{"type":"secret"}""");
         var yaml = PlanStorage.Export(session);
-        Assert.Contains("tokenEnv: CLOUDFLARE_API_TOKEN", yaml);
+        Assert.Contains("method: cloudflare-cli", yaml);
         Assert.DoesNotContain("must-not-be-uploaded", yaml);
     }
 

@@ -37,7 +37,7 @@ public class BehaviorTests
             Assert.DoesNotContain(checks, check => check.Label == "CLI cloudflared");
             Assert.DoesNotContain(checks, check => check.Label == "CLI wrangler");
             Assert.Contains(checks, check => check.Label.StartsWith("keyvault ") && check.Error == "configure a 32-character hex Cloudflare account ID");
-            Assert.Contains(checks, check => check.Label == "Environment CLOUDFLARE_API_TOKEN" && check.Error is not null);
+            Assert.DoesNotContain(checks, check => check.Label == "Environment CLOUDFLARE_API_TOKEN");
         }
     }
 

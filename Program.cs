@@ -5,25 +5,38 @@ try
 {
     var argsList = Environment.GetCommandLineArgs().Skip(1).ToArray();
     var environment = DrEnvironment.FromValue(Environment.GetEnvironmentVariable("DR_ENV"));
-    if (argsList.FirstOrDefault() == "command")
+    var first = argsList.FirstOrDefault();
+    if (first is "init" or "status" or "test" or "failover" or "rollback" or "help" or "--help" or "-h")
+    {
+        var result = await PilotLightCli.RunAsync(argsList, environment);
+        if (!string.IsNullOrEmpty(result.Output)) Console.WriteLine(result.Output);
+        return result.ExitCode;
+    }
+    if (first == "command")
     {
         var result = DrCommandEngine.Execute(environment, string.Join(' ', argsList.Skip(1)));
         Console.WriteLine(result.Output);
         return result.ExitCode;
     }
-    if (argsList.FirstOrDefault() == "shell")
+    if (first == "shell")
     {
         DrCommandPrompt.Open(environment);
         return 0;
     }
-    if (argsList.FirstOrDefault() == "setup")
+    if (first == "setup")
     {
         if (argsList.Length != 2) throw new InvalidDataException("Usage: drtui setup <plan.drp.yaml>");
         await PlanSetupWizard.OpenAsync(new Session(PlanLoader.Load(argsList[1])), environment);
         return 0;
     }
-    var checkOnly = argsList.FirstOrDefault() == "check";
-    var root = (checkOnly ? argsList.Skip(1) : argsList).FirstOrDefault() ?? "examples";
+    var checkOnly = first == "check";
+    var explicitUi = first == "ui";
+    var root = (checkOnly || explicitUi ? argsList.Skip(1) : argsList).FirstOrDefault() ?? "examples";
+    if (argsList.Length == 0 && !AnsiConsole.Profile.Capabilities.Interactive)
+    {
+        Console.WriteLine(PilotLightCli.HelpText());
+        return 0;
+    }
     if (checkOnly)
     {
         var paths = PlanLoader.Discover(root);

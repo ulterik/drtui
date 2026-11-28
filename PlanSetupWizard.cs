@@ -11,23 +11,33 @@ internal static class PlanSetupWizard
 {
     internal const string NewRepositoryChoice = "Create a new private repository";
 
-    internal static IReadOnlyList<SetupTask> Tasks(Session session, IReadOnlyList<Check> checks)
+    internal static IReadOnlyList<SetupTask> Tasks(Session session, IReadOnlyList<Check> checks, bool includeRecoveryInputs = false)
     {
         var setup = PlanSetup.From(session, checks);
         var tasks = new List<SetupTask>();
         var deferredInputs = HostingSetup.DeferredInputs(session.Plan);
         tasks.AddRange(setup.LocalDependencies.Where(check => check.Label.StartsWith("hosting ", StringComparison.Ordinal) &&
             check.Error is not null).Select(check => new SetupTask("hosting", check.Label,
-                "Choose a recovery compute provider. Cloudflare Containers/Sandbox and Linux/VPS providers use different recovery workflows.")));
+                "Choose a standby hosting provider for recovery.")));
         tasks.AddRange(setup.LocalDependencies.Where(check => check.Label.StartsWith("CLI ", StringComparison.Ordinal) &&
             check.Error is not null).Select(check => new SetupTask("tool", check.Label,
-                "Install only this plan's required tool. Every installer requires confirmation; no recovery resources are created.")));
-        tasks.AddRange(setup.Inputs.Where(field => !deferredInputs.Contains(field.Label)).Concat(setup.VaultSettings)
+                "Install the required CLI tool (requires confirmation).")));
+        tasks.AddRange(setup.Inputs.Where(field => !deferredInputs.Contains(field.Label) &&
+                (includeRecoveryInputs || !session.IsRecoveryInput(field.Label)))
+            .OrderBy(field => field.Label switch
+            {
+                "cloudflare_account_id" => 0,
+                "r2_endpoint" => 1,
+                "cloudflare_zone_id" => 2,
+                "coolify_state_uri" => 3,
+                "recovery_manifest_uri" => 3,
+                _ => 4
+            }).Concat(setup.VaultSettings)
             .Where(field => field.Error is not null)
-            .Select(field => new SetupTask("field", field.Label, field.Description ?? "Configure this plan requirement.", field)));
+            .Select(field => new SetupTask("field", field.Label, FieldGuidance(field), field)));
         tasks.AddRange(setup.LocalDependencies.Where(check => check.Label.StartsWith("Environment ", StringComparison.Ordinal) &&
             check.Error is not null).Select(check => new SetupTask("environment", check.Label,
-                "Use a scoped bootstrap API token. Enter it masked for this process only, never into the plan or GitHub.")));
+                "Scoped API token for Secrets Store (masked, session only; not saved to plan).")));
         tasks.AddRange(setup.LocalDependencies.Where(check => check.Error is not null &&
             !check.Label.StartsWith("hosting ", StringComparison.Ordinal) &&
             !check.Label.StartsWith("CLI ", StringComparison.Ordinal) &&
@@ -37,27 +47,39 @@ internal static class PlanSetupWizard
         return tasks;
     }
 
+    private static string FieldGuidance(SetupField field) => field.Label switch
+    {
+        "cloudflare_account_id" => "Select your Cloudflare account (also sets default R2 endpoint and Secrets Store account).",
+        "r2_endpoint" => "Select an existing or new R2 bucket; endpoint is derived from the account.",
+        "coolify_state_uri" or "recovery_manifest_uri" =>
+            "Select the backup object in R2 (checksum verified against trusted inventory).",
+        _ => field.Description ?? "Configure this setting."
+    };
+
     internal static void ShowStatus(Session session, IReadOnlyList<Check> checks, IReadOnlyList<SetupTask> tasks)
     {
-        AnsiConsole.WriteLine($"{tasks.Count} local configuration items need attention. Remote access is not verified.");
-        foreach (var task in tasks)
+        if (tasks.Count == 0)
+            AnsiConsole.MarkupLine("[green]Pilot-light configuration is complete.[/]");
+        else
         {
-            var reason = task.Field?.Error ?? checks.FirstOrDefault(check => check.Label == task.Label)?.Error ?? task.Guidance;
-            AnsiConsole.MarkupLine($"[yellow]- {Markup.Escape(task.Label)}:[/] {Markup.Escape(reason)}");
+            AnsiConsole.MarkupLine($"[yellow]{tasks.Count} setup item(s) remaining:[/]");
+            foreach (var task in tasks)
+            {
+                var reason = task.Field?.Error ?? checks.FirstOrDefault(check => check.Label == task.Label)?.Error ?? task.Guidance;
+                AnsiConsole.MarkupLine($"  [yellow]- {Markup.Escape(task.Label)}:[/] {Markup.Escape(reason)}");
+            }
         }
-        var deferred = HostingSetup.DeferredInputs(session.Plan);
-        if (deferred.Count > 0)
-            AnsiConsole.WriteLine("Deferred until a compatible hosting workflow is available: " +
-                string.Join(", ", deferred.Order(StringComparer.Ordinal)) + ". These inputs remain required by the current recovery plan.");
+        var recoveryInputs = session.Plan.Inputs
+            .Where(item => Session.InputPhase(item.Value) == "recovery")
+            .Select(item => item.Key)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        if (recoveryInputs.Length > 0)
+            AnsiConsole.MarkupLine($"[grey]Snapshot inputs ({Markup.Escape(string.Join(", ", recoveryInputs))}) are resolved at test/failover time.[/]");
         var blockers = checks.Where(check => check.Error is not null &&
-            (check.Label == "provider host" || check.Label.StartsWith("target compatibility ", StringComparison.Ordinal))).ToArray();
-        if (blockers.Length > 0)
-        {
-            AnsiConsole.MarkupLine("[yellow]Implementation blockers (not missing configuration):[/]");
-            foreach (var blocker in blockers)
-                AnsiConsole.WriteLine($"{blocker.Label}: {blocker.Error}");
-            AnsiConsole.WriteLine("Changing credentials or re-running configuration cannot implement these capabilities. You can still configure and save the applicable settings; live recovery remains unavailable.");
-        }
+            check.Label.StartsWith("target compatibility ", StringComparison.Ordinal)).ToArray();
+        foreach (var blocker in blockers)
+            AnsiConsole.MarkupLine($"[yellow]Compatibility:[/] {Markup.Escape(blocker.Error!)}");
     }
 
     internal static string? ValidateField(Session session, SetupField field, string entered)
@@ -89,14 +111,22 @@ internal static class PlanSetupWizard
 
     internal static bool IsCloudflareSelectionField(SetupField field) =>
         field.Label is "cloudflare_account_id" or "cloudflare_zone_id" ||
-        field.Label.EndsWith(" / Cloudflare account ID", StringComparison.Ordinal);
+        field.Label.EndsWith(" / Cloudflare account ID", StringComparison.Ordinal) ||
+        field.Label is "r2_endpoint" or "coolify_state_uri" or "recovery_manifest_uri";
 
     internal static async Task ConfigureCloudflareFieldAsync(Session session, SetupField field, DrEnvironment environment,
-        CloudflareAccounts? accounts = null, Func<string, bool>? toolExists = null, Func<string, Task>? login = null)
+        CloudflareAccounts? accounts = null, Func<string, bool>? toolExists = null, Func<string, Task>? login = null,
+        Func<string>? askNewR2BucketName = null, Func<string, bool>? confirmR2BucketCreation = null)
     {
         accounts ??= new CloudflareAccounts();
         toolExists ??= Session.ToolExists;
         login ??= LoginAsync;
+        if (field.Label is "r2_endpoint" or "coolify_state_uri" or "recovery_manifest_uri")
+        {
+            await ConfigureR2FieldAsync(session, field, environment, accounts, toolExists, login,
+                askNewR2BucketName, confirmR2BucketCreation);
+            return;
+        }
         var isZone = field.Label == "cloudflare_zone_id";
         var resource = isZone ? "zone" : "account";
         var manual = $"Enter {resource} ID manually";
@@ -169,9 +199,179 @@ internal static class PlanSetupWizard
             if (ValidateField(session, field, selectedId) is { } issue)
                 throw new InvalidDataException($"The selected Cloudflare {resource} does not satisfy this plan: {issue}");
             field.Save(PlanConfiguration.Encode(field, selectedId));
-            AnsiConsole.WriteLine($"Cloudflare {resource} selected. Recovery permissions and secret access are not verified.");
+            if (field.Label == "cloudflare_account_id")
+                session.ApplyCloudflareAccountDefaults(selectedId);
+            AnsiConsole.MarkupLine($"[green]Selected Cloudflare {resource}.[/]");
             return;
         }
+    }
+
+    private static async Task ConfigureR2FieldAsync(Session session, SetupField field, DrEnvironment environment,
+        CloudflareAccounts accounts, Func<string, bool> toolExists, Func<string, Task> login,
+        Func<string>? askNewR2BucketName, Func<string, bool>? confirmR2BucketCreation)
+    {
+        const string manual = "Enter value manually";
+        const string retry = "Retry CLI discovery";
+        const string skip = "Keep current value / skip for now";
+        const string createBucket = "Create a new R2 bucket";
+        var endpointField = field.Label == "r2_endpoint";
+        askNewR2BucketName ??= () => AnsiConsole.Prompt(new TextPrompt<string>("New R2 bucket name:")
+            .Validate(value => CloudflareAccounts.ValidateR2BucketName(value) is { } issue
+                ? ValidationResult.Error(issue) : ValidationResult.Success()));
+        if (!toolExists("cf"))
+            AnsiConsole.WriteLine("cf is not installed or not on PATH. Install it to list your Cloudflare R2 buckets and objects.");
+        if (!endpointField)
+            AnsiConsole.WriteLine("Choose the exact existing backup object. Checksums remain a separate trusted-inventory requirement.");
+
+        while (true)
+        {
+            try
+            {
+                if (!toolExists("cf"))
+                    throw new InvalidDataException("cf is unavailable for R2 discovery.");
+                var identity = await accounts.DiscoverAsync();
+                if (!identity.Authenticated)
+                {
+                    AnsiConsole.WriteLine("Cloudflare CLI credentials are missing or expired. Sign in before listing R2 resources.");
+                    if (!AnsiConsole.Confirm("Start cf's browser login? Credentials stay outside the plan.", true))
+                        throw new InvalidDataException("Cloudflare login was skipped.");
+                    await login("cf");
+                    identity = await accounts.DiscoverAsync();
+                    if (!identity.Authenticated)
+                        throw new InvalidDataException("cf still does not report valid credentials after login.");
+                }
+
+                string accountId;
+                if (endpointField)
+                {
+                    var currentAccount = R2AccountId(field.DisplayValue);
+                    var accountChoice = SelectCloudflareAccount(identity.Accounts, currentAccount, manual, retry, skip);
+                    if (accountChoice == retry) continue;
+                    if (accountChoice == skip) return;
+                    if (accountChoice == manual)
+                    {
+                        PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                        return;
+                    }
+                    accountId = identity.Accounts.Single(account =>
+                        AccountLabel(account) == accountChoice).Id;
+                }
+                else
+                {
+                    accountId = R2AccountId(session.Inputs.TryGetValue("r2_endpoint", out var rawEndpoint)
+                        ? JsonSerializer.Deserialize<string>(rawEndpoint) ?? "" : "") ??
+                        throw new InvalidDataException("Choose the R2 account first by configuring r2_endpoint.");
+                }
+
+                var buckets = await accounts.DiscoverR2BucketsAsync(accountId);
+                if (buckets.Count == 0 && !endpointField)
+                    throw new InvalidDataException("cf returned no R2 buckets in this account. Check R2 access; no value was selected.");
+                var bucketChoice = AnsiConsole.Prompt(new SelectionPrompt<string>()
+                    .Title(endpointField ? "Choose an R2 bucket for this endpoint" : "Choose an existing R2 bucket")
+                    .UseConverter(Markup.Escape)
+                    .AddChoices(buckets.Select(bucket => "Bucket: " + bucket.Name)
+                        .Concat(endpointField ? [createBucket] : [])
+                        .Concat([manual, retry, skip])));
+                if (bucketChoice == retry) continue;
+                if (bucketChoice == skip) return;
+                if (bucketChoice == createBucket)
+                {
+                    var newBucketName = askNewR2BucketName();
+                    if (!(confirmR2BucketCreation?.Invoke(newBucketName) ??
+                        AnsiConsole.Confirm($"Create R2 bucket '{Markup.Escape(newBucketName)}' in Cloudflare account {accountId}?", false)))
+                        return;
+                    var created = await accounts.CreateR2BucketAsync(accountId, newBucketName);
+                    var endpoint = $"https://{accountId}.r2.cloudflarestorage.com";
+                    if (ValidateField(session, field, endpoint) is { } createIssue)
+                        throw new InvalidDataException($"The discovered R2 endpoint does not satisfy this plan: {createIssue}");
+                    field.Save(PlanConfiguration.Encode(field, endpoint));
+                    session.ApplyCloudflareAccountDefaults(accountId);
+                    AnsiConsole.MarkupLine($"[green]Created R2 bucket '{Markup.Escape(created.Name)}'.[/]");
+                    return;
+                }
+                if (bucketChoice == manual)
+                {
+                    PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                    return;
+                }
+                var bucketName = buckets.Single(bucket => "Bucket: " + bucket.Name == bucketChoice).Name;
+                if (endpointField)
+                {
+                    var endpoint = $"https://{accountId}.r2.cloudflarestorage.com";
+                    if (ValidateField(session, field, endpoint) is { } issue)
+                        throw new InvalidDataException($"The discovered R2 endpoint does not satisfy this plan: {issue}");
+                    field.Save(PlanConfiguration.Encode(field, endpoint));
+                    session.ApplyCloudflareAccountDefaults(accountId);
+                    AnsiConsole.MarkupLine($"[green]Selected R2 bucket '{Markup.Escape(bucketName)}'.[/]");
+                    return;
+                }
+
+                var objects = await accounts.DiscoverR2ObjectsAsync(accountId, bucketName);
+                if (objects.Count == 0)
+                    throw new InvalidDataException($"R2 bucket '{bucketName}' contains no listable objects.");
+                var objectChoice = AnsiConsole.Prompt(new SelectionPrompt<string>()
+                    .Title("Choose the exact backup object")
+                    .PageSize(12).EnableSearch()
+                    .UseConverter(Markup.Escape)
+                    .AddChoices(objects.Select(item => "Object: " + item.Key).Concat([manual, retry, skip])));
+                if (objectChoice == retry) continue;
+                if (objectChoice == skip) return;
+                if (objectChoice == manual)
+                {
+                    PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                    return;
+                }
+                var key = objects.Single(item => "Object: " + item.Key == objectChoice).Key;
+                var uri = $"s3://{bucketName}/{string.Join("/", key.Split('/').Select(Uri.EscapeDataString))}";
+                if (ValidateField(session, field, uri) is { } uriIssue)
+                    throw new InvalidDataException($"The discovered object URI does not satisfy this plan: {uriIssue}");
+                field.Save(PlanConfiguration.Encode(field, uri));
+                AnsiConsole.WriteLine("The selected object URI was saved. Its checksum must still come from the trusted backup inventory.");
+                return;
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or Win32Exception or
+                OperationCanceledException or JsonException)
+            {
+                AnsiConsole.MarkupLine($"[red]Cloudflare R2 discovery failed:[/] {Markup.Escape(error.Message)}");
+                AnsiConsole.WriteLine("No plan value was changed. If you chose bucket creation, check Cloudflare before retrying.");
+                var action = AnsiConsole.Prompt(new SelectionPrompt<string>()
+                    .AddChoices(manual, retry, skip));
+                if (action == retry) continue;
+                if (action == skip) return;
+                PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                return;
+            }
+        }
+    }
+
+    private static string AccountLabel(CloudflareAccount account) =>
+        $"{account.Name.ReplaceLineEndings(" ")} ({account.Id})";
+
+    private static string SelectCloudflareAccount(IReadOnlyList<CloudflareAccount> accounts,
+        string? preferredAccount, string manual, string retry, string skip)
+    {
+        var choices = accounts.OrderBy(account =>
+                !string.Equals(account.Id, preferredAccount, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(account => account.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(AccountLabel).ToArray();
+        return AnsiConsole.Prompt(new SelectionPrompt<string>()
+            .Title("Choose the Cloudflare account that owns your R2 bucket")
+            .UseConverter(Markup.Escape)
+            .AddChoices(choices.Concat([manual, retry, skip])));
+    }
+
+    private static string? R2AccountId(string endpoint)
+    {
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+            uri.AbsolutePath != "/" || uri.UserInfo.Length > 0 ||
+            uri.Query.Length > 0 || uri.Fragment.Length > 0)
+            return null;
+        const string suffix = ".r2.cloudflarestorage.com";
+        var host = uri.Host;
+        if (!host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return null;
+        var accountId = host[..^suffix.Length];
+        return Session.ValidateCloudflareAccountId(accountId) is null ? accountId : null;
     }
 
     internal static async Task<Session> OpenAsync(Session session, DrEnvironment environment)
@@ -184,6 +384,7 @@ internal static class PlanSetupWizard
             var saved = PlanLoader.Load(draft);
             if ((string?)saved.Metadata["id"] != (string?)session.Plan.Metadata["id"])
                 throw new InvalidDataException("Saved draft belongs to another plan.");
+            PilotLightCli.SyncInputPhases(session.Plan, saved);
             session = new Session(saved);
         }
         var firstPass = true;
@@ -192,41 +393,38 @@ internal static class PlanSetupWizard
             var checks = await session.TestAsync();
             var tasks = Tasks(session, checks);
             AnsiConsole.Clear();
-            AnsiConsole.MarkupLine($"{environment.PromptMarkup} [bold aqua]Guided plan setup[/]");
+            AnsiConsole.MarkupLine($"{environment.PromptMarkup} [bold aqua]Pilot-light setup[/]");
             ShowStatus(session, checks, tasks);
-            AnsiConsole.WriteLine("Recommended: private GitHub for the non-secret plan; Cloudflare Secrets Store for credentials.");
-            AnsiConsole.WriteLine("Setup never provisions servers, changes DNS, or starts recovery.");
 
             var action = firstPass && tasks.Count > 0 ? "Configure missing requirements" :
-                AnsiConsole.Prompt(new SelectionPrompt<string>().Title("Next setup action").AddChoices(
-                    tasks.Count > 0 ? "Configure missing requirements" : "Local configuration complete (review status)",
-                    "Review hosting selection", "Authentication and secret guidance",
-                    "Save draft and publish to private GitHub", "Recheck local setup", "Back to configuration"));
+                AnsiConsole.Prompt(new SelectionPrompt<string>().Title("Next action").AddChoices(
+                    tasks.Count > 0 ? "Configure missing requirements" : "Review setup status",
+                    "Hosting target", "CLI auth & secrets",
+                    "Save & publish to GitHub", "Recheck", "Done"));
             firstPass = false;
-            if (action == "Back to configuration") return session;
+            if (action == "Done") return session;
             try
             {
-                if (action is "Configure missing requirements" or "Local configuration complete (review status)")
+                if (action is "Configure missing requirements" or "Review setup status")
                 {
                     if (tasks.Count == 0)
                     {
-                        AnsiConsole.WriteLine("No missing applicable local configuration. Save/publish the draft or return to configuration; implementation blockers are separate.");
+                        AnsiConsole.MarkupLine("[green]Setup complete.[/] Next: run [aqua]drtui status[/] or [aqua]drtui test --dry-run[/].");
                         Acknowledge();
                         continue;
                     }
                     var backToMenu = false;
                     foreach (var task in tasks)
                     {
-                        AnsiConsole.MarkupLine($"[bold aqua]{Markup.Escape(task.Label)}[/]");
-                        AnsiConsole.WriteLine(task.Guidance);
+                        AnsiConsole.MarkupLine($"[bold aqua]{Markup.Escape(task.Label)}[/] [grey]- {Markup.Escape(task.Guidance)}[/]");
                         var choice = AnsiConsole.Prompt(new SelectionPrompt<string>().AddChoices(
-                            "Configure now (recommended)", "Skip for now", "Back to setup menu"));
-                        if (choice == "Back to setup menu")
+                            "Configure", "Skip", "Back"));
+                        if (choice == "Back")
                         {
                             backToMenu = true;
                             break;
                         }
-                        if (choice == "Skip for now") continue;
+                        if (choice == "Skip") continue;
                         if (task.Kind == "hosting")
                         {
                             ConfigureHosting(session, task.Label[8..]);
@@ -254,21 +452,21 @@ internal static class PlanSetupWizard
                         Save(session);
                     }
                     if (backToMenu) continue;
-                    if (AnsiConsole.Confirm("Review CLI authentication and recovery-secret setup?", true))
+                    if (AnsiConsole.Confirm("Check CLI authentication?", false))
                         await AuthenticationAsync(session);
-                    if (AnsiConsole.Confirm("Save and offer publication to your private GitHub repository?", true))
+                    if (AnsiConsole.Confirm("Publish config to private GitHub repo?", false))
                         await PublishAsync(session);
                     Acknowledge();
                 }
-                else if (action == "Review hosting selection")
+                else if (action == "Hosting target")
                 {
                     foreach (var provider in HostingSetup.Providers(session.Plan).ToArray())
                         ConfigureHosting(session, provider.Key);
                     Save(session);
                 }
-                else if (action == "Authentication and secret guidance")
+                else if (action == "CLI auth & secrets")
                     await AuthenticationAsync(session);
-                else if (action == "Save draft and publish to private GitHub")
+                else if (action == "Save & publish to GitHub")
                     await PublishAsync(session);
             }
             catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or
@@ -283,24 +481,17 @@ internal static class PlanSetupWizard
 
     internal static void ConfigureHosting(Session session, string name)
     {
-        var options = HostingSetup.Choices.Select(choice => choice.Name)
+        var choices = HostingSetup.CompatibleChoices(session.Plan);
+        var options = choices.Select(choice => choice.Name)
             .Concat(["Other Linux/VPS provider", "Leave unselected"]).ToArray();
         var selected = AnsiConsole.Prompt(new SelectionPrompt<string>()
-            .Title("Which provider will host the recovered workloads?").AddChoices(options));
+            .Title("Standby hosting provider:").AddChoices(options));
         if (selected == "Leave unselected") return;
-        var choice = HostingSetup.Choices.FirstOrDefault(choice => choice.Name == selected);
+        var choice = choices.FirstOrDefault(choice => choice.Name == selected);
         var provider = choice?.Provider ?? AnsiConsole.Ask<string>("Provider identifier (lowercase, no spaces):");
-        var executable = choice?.Executable ?? AnsiConsole.Ask<string>("Provider's CLI executable (not a command):");
+        var executable = choice?.Executable ?? AnsiConsole.Ask<string>("Provider CLI executable:");
         HostingSetup.Configure(session.Plan.Providers[name]!, provider, executable);
-        AnsiConsole.WriteLine(choice?.Documentation ?? "Follow your hosting provider's official CLI installation and authentication documentation.");
-        if (choice?.TargetKind == "cloudflare-container")
-        {
-            AnsiConsole.WriteLine("Cloudflare selected with cf. Containers/Sandbox runs Linux microVM compute through Workers/Durable Objects, not the SSH host interface used by this plan.");
-            if (HostingSetup.CompatibilityIssue(session.Plan, session.Plan.Providers[name]!) is { } compatibility)
-                AnsiConsole.MarkupLine($"[yellow]{Markup.Escape(compatibility)}[/]");
-        }
-        else AnsiConsole.WriteLine("Use a dedicated recovery project and scoped credentials. Select a region, size, and immutable image supported by this provider.");
-        AnsiConsole.WriteLine("This saves a provider selection only. No server is provisioned; the execution adapter is still planned.");
+        AnsiConsole.MarkupLine($"[green]Selected {Markup.Escape(provider)}[/] (CLI: [aqua]{Markup.Escape(executable)}[/]).");
     }
 
     private static async Task AuthenticationAsync(Session session)
@@ -328,7 +519,10 @@ internal static class PlanSetupWizard
             AnsiConsole.WriteLine($"Configure secret names in {requirement.Vault}: {string.Join(", ", requirement.Names)}");
             AnsiConsole.WriteLine("Use the provider's secure console. Secret existence and permissions are not checked by this local setup.");
         }
-        AnsiConsole.WriteLine("cf login does not set the bootstrap CLOUDFLARE_API_TOKEN required by this plan; guided setup accepts that token masked, for this process only.");
+        if (session.Vaults.Values.Any(vault => vault.AuthMethod == "cloudflare-api-token"))
+            AnsiConsole.WriteLine("This plan uses CLOUDFLARE_API_TOKEN for Secrets Store; enter it masked for this session only.");
+        else if (session.Vaults.Values.Any(vault => vault.AuthMethod == "cloudflare-cli"))
+            AnsiConsole.WriteLine("Cloudflare authentication uses your cf CLI login (no separate CLOUDFLARE_API_TOKEN required).");
         AnsiConsole.WriteLine("R2 credentials should be read-only for the backup bucket. DNS/Tunnel credentials should be scoped to the recovery account/zone.");
         Acknowledge();
     }

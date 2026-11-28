@@ -63,9 +63,9 @@ public class InteractiveStartupTests
         finally { AnsiConsole.Console = previous; }
 
         var output = writer.ToString();
-        Assert.Equal(startWithSetup || missingConfiguration, output.Contains("Guided plan setup", StringComparison.Ordinal));
+        Assert.Equal(startWithSetup || missingConfiguration, output.Contains("Pilot-light setup", StringComparison.Ordinal));
         Assert.DoesNotContain("Start guided setup?", output);
-        Assert.DoesNotContain("Review CLI authentication and recovery-secret setup?", output);
+        Assert.DoesNotContain("Check CLI authentication?", output);
         Assert.Contains("Live recovery unavailable", output);
         Assert.Equal(0, input.Remaining);
     }
@@ -86,38 +86,65 @@ public class InteractiveStartupTests
     }
 
     [Fact]
-    public void ProviderPromptIncludesCloudflareAndAcceptsItsSelectionWithTheCfCli()
+    public void ProviderPromptOmitsIncompatibleCloudflareForSshPlansAndOffersItForContainerPlans()
     {
-        var session = new Session(new Plan(JsonNode.Parse("""
+        var sshSession = new Session(new Plan(JsonNode.Parse("""
             {
-              "metadata":{"id":"cloudflare-choice"},
+              "metadata":{"id":"ssh-choice"},
               "providers":{"hosting":{"kind":"infrastructure","config":{"provisioning":"native-cli"}}},
               "steps":[{"uses":"engine/probeSSH"}]
             }
             """)!.AsObject()));
-        using var writer = new StringWriter();
-        var console = DispatchProxy.Create<IAnsiConsole, ScriptedConsole>();
-        var scripted = (ScriptedConsole)console;
-        scripted.Inner = AnsiConsole.Create(new AnsiConsoleSettings
+        using var sshWriter = new StringWriter();
+        var sshConsole = DispatchProxy.Create<IAnsiConsole, ScriptedConsole>();
+        var sshScripted = (ScriptedConsole)sshConsole;
+        sshScripted.Inner = AnsiConsole.Create(new AnsiConsoleSettings
         {
             Ansi = AnsiSupport.Yes, Interactive = InteractionSupport.Yes,
-            Out = new AnsiConsoleOutput(writer)
+            Out = new AnsiConsoleOutput(sshWriter)
         });
-        var input = new ScriptedInput([ConsoleKey.Enter]);
-        scripted.Input = input;
+        var sshInput = new ScriptedInput([ConsoleKey.Enter]);
+        sshScripted.Input = sshInput;
         var previous = AnsiConsole.Console;
         try
         {
-            AnsiConsole.Console = console;
-            PlanSetupWizard.ConfigureHosting(session, "hosting");
+            AnsiConsole.Console = sshConsole;
+            PlanSetupWizard.ConfigureHosting(sshSession, "hosting");
         }
         finally { AnsiConsole.Console = previous; }
-        Assert.Contains("Which provider will host the recovered workloads?", writer.ToString());
-        Assert.Contains("Cloudflare (Containers / Sandbox)", writer.ToString());
-        Assert.Contains("Cloudflare selected with cf", writer.ToString());
-        Assert.Equal("cloudflare", (string?)session.Plan.Providers["hosting"]?["config"]?["provider"]);
-        Assert.Equal("cf", (string?)session.Plan.Providers["hosting"]?["config"]?["clientPath"]);
-        Assert.Equal(0, input.Remaining);
+        Assert.Contains("Standby hosting provider:", sshWriter.ToString());
+        Assert.DoesNotContain("Cloudflare (Containers / Sandbox)", sshWriter.ToString());
+        Assert.Equal("hetzner", (string?)sshSession.Plan.Providers["hosting"]?["config"]?["provider"]);
+        Assert.Equal("hcloud", (string?)sshSession.Plan.Providers["hosting"]?["config"]?["clientPath"]);
+        Assert.Equal(0, sshInput.Remaining);
+
+        var containerSession = new Session(new Plan(JsonNode.Parse("""
+            {
+              "metadata":{"id":"cloudflare-choice"},
+              "providers":{"hosting":{"kind":"infrastructure","config":{"provisioning":"native-cli"}}},
+              "steps":[]
+            }
+            """)!.AsObject()));
+        using var containerWriter = new StringWriter();
+        var containerConsole = DispatchProxy.Create<IAnsiConsole, ScriptedConsole>();
+        var containerScripted = (ScriptedConsole)containerConsole;
+        containerScripted.Inner = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.Yes, Interactive = InteractionSupport.Yes,
+            Out = new AnsiConsoleOutput(containerWriter)
+        });
+        var containerInput = new ScriptedInput([ConsoleKey.Enter]);
+        containerScripted.Input = containerInput;
+        try
+        {
+            AnsiConsole.Console = containerConsole;
+            PlanSetupWizard.ConfigureHosting(containerSession, "hosting");
+        }
+        finally { AnsiConsole.Console = previous; }
+        Assert.Contains("Cloudflare (Containers / Sandbox)", containerWriter.ToString());
+        Assert.Equal("cloudflare", (string?)containerSession.Plan.Providers["hosting"]?["config"]?["provider"]);
+        Assert.Equal("cf", (string?)containerSession.Plan.Providers["hosting"]?["config"]?["clientPath"]);
+        Assert.Equal(0, containerInput.Remaining);
     }
 
     [Theory]
@@ -310,12 +337,10 @@ public class InteractiveStartupTests
         var output = writer.ToString();
         Assert.Contains("backup_location:", output);
         Assert.Contains("required input is missing", output);
-        Assert.Contains("Implementation blockers (not missing configuration)", output);
+        Assert.Contains("Compatibility:", output);
         Assert.Contains("SSH host recovery", output);
-        Assert.Contains("vm_flavor", output);
         Assert.DoesNotContain("vm_flavor: required input is missing", output);
-        Assert.DoesNotContain("1 local requirements need attention", output);
-        Assert.DoesNotContain("Review CLI authentication and recovery-secret setup?", output);
+        Assert.DoesNotContain("Check CLI authentication?", output);
         Assert.Equal("cloudflare", (string?)session.Plan.Providers["hosting"]?["config"]?["provider"]);
         Assert.Equal(0, input.Remaining);
     }
@@ -347,11 +372,11 @@ public class InteractiveStartupTests
         }
         finally { AnsiConsole.Console = previous; }
         var output = writer.ToString();
-        Assert.Contains("0 local configuration items need attention", output);
-        Assert.Contains("Local configuration complete (review status)", output);
-        Assert.Contains("provider host: not implemented", output);
-        Assert.DoesNotContain("Review CLI authentication and recovery-secret setup?", output);
-        Assert.DoesNotContain("Save and offer publication", output);
+        Assert.Contains("Pilot-light configuration is complete.", output);
+        Assert.Contains("Review setup status", output);
+        Assert.Contains("Setup complete.", output);
+        Assert.DoesNotContain("Check CLI authentication?", output);
+        Assert.DoesNotContain("Publish config to private GitHub repo?", output);
         Assert.Equal(0, input.Remaining);
     }
 
@@ -434,7 +459,7 @@ public class InteractiveStartupTests
             JsonSerializer.Deserialize<string>(session.Inputs["cloudflare_account_id"]));
         Assert.Contains(selectedId, output);
         Assert.Contains("[red]Same name[/]", output);
-        Assert.Contains("Recovery permissions and secret access are not verified", output);
+        Assert.Contains("Selected Cloudflare account.", output);
         Assert.DoesNotContain("Value:", output);
         Assert.Null(session.Plan.Inputs["cloudflare_account_id"]?["default"]);
         Assert.Equal("", (string?)session.Plan.Providers["recovery_secrets"]?["config"]?["accountId"]);
@@ -457,6 +482,119 @@ public class InteractiveStartupTests
                 Directory.Delete(draftRoot);
             }
         }
+    }
+
+    [Fact]
+    public async Task R2SetupSelectsAnExistingBucketAndBackupObjectFromTheCloudflareCli()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        var session = new Session(PlanLoader.Load(Path.Combine(root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml")));
+        var accountId = new string('a', 32);
+        var calls = new List<string[]>();
+        var accounts = new CloudflareAccounts((arguments, _) =>
+        {
+            calls.Add(arguments.ToArray());
+            return Task.FromResult(arguments[0] switch
+            {
+                "auth" => new SetupCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    authenticated = true, tokenValid = true,
+                    accounts = new[] { new { id = accountId, name = "Recovery account" } }
+                })),
+                "r2" when arguments[1] == "buckets" => new SetupCommandResult(0,
+                    """{"buckets":[{"name":"coolify-backups"}]}"""),
+                "r2" => new SetupCommandResult(0,
+                    """{"objects":[{"key":"recovery/coolify-state.tar.zst"}]}"""),
+                _ => throw new InvalidOperationException("Unexpected command.")
+            });
+        });
+        var endpoint = PlanSetup.From(session, session.Check(_ => true)).Inputs.Single(field => field.Label == "r2_endpoint");
+        var output = await RunCloudflarePromptAsync([ConsoleKey.Enter, ConsoleKey.Enter],
+            () => PlanSetupWizard.ConfigureCloudflareFieldAsync(session, endpoint, DrEnvironment.FromValue(null),
+                accounts, _ => true));
+        Assert.Equal($"https://{accountId}.r2.cloudflarestorage.com",
+            JsonSerializer.Deserialize<string>(session.Inputs["r2_endpoint"]));
+        Assert.Contains("coolify-backups", output);
+
+        var stateUri = PlanSetup.From(session, session.Check(_ => true)).Inputs.Single(field => field.Label == "coolify_state_uri");
+        await RunCloudflarePromptAsync([ConsoleKey.Enter, ConsoleKey.Enter],
+            () => PlanSetupWizard.ConfigureCloudflareFieldAsync(session, stateUri, DrEnvironment.FromValue(null),
+                accounts, _ => true));
+        Assert.Equal("s3://coolify-backups/recovery/coolify-state.tar.zst",
+            JsonSerializer.Deserialize<string>(session.Inputs["coolify_state_uri"]));
+        Assert.Equal(2, calls.Count(arguments => arguments.SequenceEqual(["r2", "buckets", "list"])));
+        Assert.Contains(calls, arguments => arguments.SequenceEqual(
+            ["r2", "objects", "list", "--bucket-name", "coolify-backups"]));
+    }
+
+    [Fact]
+    public async Task R2EndpointSetupCanCreateAndVerifyANewBucketAfterExplicitConfirmation()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        var session = new Session(PlanLoader.Load(Path.Combine(root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml")));
+        var accountId = new string('a', 32);
+        var calls = new List<string[]>();
+        var bucketLists = 0;
+        var accounts = new CloudflareAccounts((arguments, _) =>
+        {
+            calls.Add(arguments.ToArray());
+            return Task.FromResult(arguments[0] switch
+            {
+                "auth" => new SetupCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    authenticated = true, tokenValid = true,
+                    accounts = new[] { new { id = accountId, name = "Recovery account" } }
+                })),
+                "r2" when arguments[2] == "list" => new SetupCommandResult(0,
+                    JsonSerializer.Serialize(++bucketLists == 1
+                        ? Array.Empty<object>()
+                        : new[] { new { name = "new-recovery-bucket" } })),
+                "r2" when arguments[2] == "create" => new SetupCommandResult(0, ""),
+                _ => throw new InvalidOperationException("Unexpected command.")
+            });
+        });
+        var endpoint = PlanSetup.From(session, session.Check(_ => true)).Inputs.Single(field => field.Label == "r2_endpoint");
+        var output = await RunCloudflarePromptAsync([ConsoleKey.Enter, ConsoleKey.Enter],
+            () => PlanSetupWizard.ConfigureCloudflareFieldAsync(session, endpoint, DrEnvironment.FromValue(null),
+                accounts, _ => true, askNewR2BucketName: () => "new-recovery-bucket",
+                confirmR2BucketCreation: name => name == "new-recovery-bucket"));
+
+        Assert.Equal($"https://{accountId}.r2.cloudflarestorage.com",
+            JsonSerializer.Deserialize<string>(session.Inputs["r2_endpoint"]));
+        Assert.Contains("Create a new R2 bucket", output);
+        Assert.Contains("Created R2 bucket 'new-recovery-bucket'", output);
+        Assert.Contains(calls, arguments => arguments.SequenceEqual(
+            ["r2", "buckets", "create", "--name", "new-recovery-bucket"]));
+        Assert.Equal(2, bucketLists);
+    }
+
+    [Fact]
+    public async Task R2EndpointSetupDoesNotCreateABucketWithoutConfirmation()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        var session = new Session(PlanLoader.Load(Path.Combine(root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml")));
+        var accountId = new string('a', 32);
+        var calls = new List<string[]>();
+        var accounts = new CloudflareAccounts((arguments, _) =>
+        {
+            calls.Add(arguments.ToArray());
+            return Task.FromResult(arguments[0] == "auth"
+                ? new SetupCommandResult(0, JsonSerializer.Serialize(new
+                {
+                    authenticated = true, tokenValid = true,
+                    accounts = new[] { new { id = accountId, name = "Recovery account" } }
+                }))
+                : new SetupCommandResult(0, """{"buckets":[]}"""));
+        });
+        var endpoint = PlanSetup.From(session, session.Check(_ => true)).Inputs.Single(field => field.Label == "r2_endpoint");
+
+        await RunCloudflarePromptAsync([ConsoleKey.Enter, ConsoleKey.Enter],
+            () => PlanSetupWizard.ConfigureCloudflareFieldAsync(session, endpoint, DrEnvironment.FromValue(null),
+                accounts, _ => true, askNewR2BucketName: () => "new-recovery-bucket",
+                confirmR2BucketCreation: _ => false));
+
+        Assert.DoesNotContain(calls, arguments => arguments.Contains("create", StringComparer.Ordinal));
+        Assert.DoesNotContain("r2_endpoint", session.Inputs.Keys);
     }
 
     [Theory]
@@ -617,7 +755,7 @@ public class InteractiveStartupTests
         Assert.Equal(new string('c', 32), session.Vaults["recovery_secrets"].AccountId);
         Assert.Null(session.Plan.Inputs["cloudflare_zone_id"]?["default"]);
         Assert.Contains("b.example.com", output);
-        Assert.Contains("Cloudflare zone selected", output);
+        Assert.Contains("Selected Cloudflare zone.", output);
         Assert.DoesNotContain("Value:", output);
         var draftRoot = Path.Combine(Path.GetTempPath(), "drtui-zone-" + Guid.NewGuid().ToString("N"));
         string? path = null;

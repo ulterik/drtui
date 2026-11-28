@@ -68,7 +68,7 @@ public class RecoveryPlanTests
                 .Select(check => check.Label[4..]));
         Assert.All(checks.Where(check => check.Label.StartsWith("CLI ", StringComparison.Ordinal)),
             check => Assert.Null(check.Error));
-        Assert.All(session.Vaults.Values, vault => Assert.Equal("cloudflare-api-token", vault.AuthMethod));
+        Assert.All(session.Vaults.Values, vault => Assert.Equal("cloudflare-cli", vault.AuthMethod));
         Assert.Contains(checks, check => check.Label == "hosting hosting" && check.Error is not null);
         Assert.DoesNotContain("terraform", session.Plan.Document.ToJsonString());
         Assert.DoesNotContain(session.Plan.Providers, provider => provider.Value?["config"]?["profile"] is not null);

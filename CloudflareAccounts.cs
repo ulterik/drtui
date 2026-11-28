@@ -6,6 +6,8 @@ namespace Drtui;
 
 internal sealed record CloudflareAccount(string Id, string Name);
 internal sealed record CloudflareZone(string Id, string Name);
+internal sealed record CloudflareR2Bucket(string Name);
+internal sealed record CloudflareR2Object(string Key);
 internal sealed record CloudflareIdentity(bool Authenticated, IReadOnlyList<CloudflareAccount> Accounts);
 
 internal sealed class CloudflareAccounts(
@@ -91,6 +93,130 @@ internal sealed class CloudflareAccounts(
             .ThenBy(zone => zone.Id, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    internal async Task<IReadOnlyList<CloudflareR2Bucket>> DiscoverR2BucketsAsync(string accountId,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateR2AccountId(accountId);
+        var result = await RunWithAccountAsync(["r2", "buckets", "list"], cancellationToken, accountId);
+        if (result.ExitCode != 0)
+            throw new InvalidDataException("cf R2 bucket discovery failed. Check CLI authentication, network access, and R2 read permissions for the selected account.");
+        using var document = ParseR2Json(result.Output, "buckets");
+        var buckets = ReadCollection(document.RootElement, "buckets", "bucket");
+        var discovered = new List<CloudflareR2Bucket>();
+        foreach (var bucket in buckets)
+        {
+            if (bucket.ValueKind != JsonValueKind.Object ||
+                !bucket.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(name.GetString()))
+                throw new InvalidDataException("cf returned an invalid R2 bucket entry.");
+            var value = name.GetString()!;
+            if (!discovered.Any(item => string.Equals(item.Name, value, StringComparison.Ordinal)))
+                discovered.Add(new CloudflareR2Bucket(value));
+        }
+        return discovered.OrderBy(bucket => bucket.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    internal async Task<CloudflareR2Bucket> CreateR2BucketAsync(string accountId, string bucketName,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateR2AccountId(accountId);
+        if (ValidateR2BucketName(bucketName) is { } issue)
+            throw new InvalidDataException(issue);
+        var result = await RunWithAccountAsync(["r2", "buckets", "create", "--name", bucketName],
+            cancellationToken, accountId);
+        if (result.ExitCode != 0)
+            throw new InvalidDataException("cf R2 bucket creation failed. Check account permissions, the bucket name, and network access.");
+        var buckets = await DiscoverR2BucketsAsync(accountId, cancellationToken);
+        return buckets.FirstOrDefault(bucket => string.Equals(bucket.Name, bucketName, StringComparison.Ordinal)) ??
+            throw new InvalidDataException("cf completed the R2 bucket creation command, but the new bucket was not present in the subsequent account listing.");
+    }
+
+    internal static string? ValidateR2BucketName(string bucketName) =>
+        bucketName.Length is < 3 or > 63 ||
+        !IsAsciiAlphaNumeric(bucketName[0]) ||
+        !IsAsciiAlphaNumeric(bucketName[^1]) ||
+        bucketName.Any(character => !IsAsciiAlphaNumeric(character) && character != '-') ||
+        bucketName.Any(character => character is >= 'A' and <= 'Z')
+            ? "Bucket names must be 3-63 lowercase letters, numbers, or hyphens, and start and end with a letter or number."
+            : null;
+
+    private static bool IsAsciiAlphaNumeric(char character) =>
+        character is >= 'a' and <= 'z' or >= '0' and <= '9';
+
+    internal async Task<IReadOnlyList<CloudflareR2Object>> DiscoverR2ObjectsAsync(string accountId, string bucketName,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateR2AccountId(accountId);
+        if (string.IsNullOrWhiteSpace(bucketName) || bucketName.Any(char.IsControl))
+            throw new InvalidDataException("Select a valid R2 bucket before discovering its objects.");
+        var result = await RunWithAccountAsync(["r2", "objects", "list", "--bucket-name", bucketName],
+            cancellationToken, accountId);
+        if (result.ExitCode != 0)
+            throw new InvalidDataException("cf R2 object discovery failed. Check CLI authentication, network access, and object-read permissions for the selected account and bucket.");
+        using var document = ParseR2Json(result.Output, "objects");
+        if (HasTruncatedCollection(document.RootElement))
+            throw new InvalidDataException("cf returned a partial R2 object list. Use manual entry or retry after narrowing the bucket contents.");
+        var objects = ReadCollection(document.RootElement, "objects", "object");
+        var discovered = new List<CloudflareR2Object>();
+        foreach (var item in objects)
+        {
+            if (item.ValueKind != JsonValueKind.Object ||
+                !item.TryGetProperty("key", out var key) || key.ValueKind != JsonValueKind.String ||
+                string.IsNullOrWhiteSpace(key.GetString()) || key.GetString()!.Any(char.IsControl))
+                throw new InvalidDataException("cf returned an invalid R2 object entry.");
+            var value = key.GetString()!;
+            if (!discovered.Any(existing => string.Equals(existing.Key, value, StringComparison.Ordinal)))
+                discovered.Add(new CloudflareR2Object(value));
+        }
+        return discovered.OrderBy(item => item.Key, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(item => item.Key, StringComparer.Ordinal).ToArray();
+    }
+
+    private static void ValidateR2AccountId(string accountId)
+    {
+        if (Session.ValidateCloudflareAccountId(accountId) is not null)
+            throw new InvalidDataException("Choose a valid Cloudflare account before discovering R2 resources.");
+    }
+
+    private static JsonDocument ParseR2Json(string output, string resource)
+    {
+        try { return JsonDocument.Parse(output); }
+        catch (JsonException)
+        {
+            throw new InvalidDataException($"cf returned invalid JSON during R2 {resource} discovery.");
+        }
+    }
+
+    private static IReadOnlyList<JsonElement> ReadCollection(JsonElement root, string property, string kind)
+    {
+        var collection = root;
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            if (!root.TryGetProperty(property, out collection))
+            {
+                if (!root.TryGetProperty("result", out collection))
+                    throw new InvalidDataException($"cf did not return an R2 {kind} list.");
+                if (collection.ValueKind == JsonValueKind.Object &&
+                    !collection.TryGetProperty(property, out collection))
+                    throw new InvalidDataException($"cf did not return an R2 {kind} list.");
+            }
+        }
+        if (collection.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException($"cf did not return an R2 {kind} list.");
+        return collection.EnumerateArray().Select(item => item.Clone()).ToArray();
+    }
+
+    private static bool HasTruncatedCollection(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return false;
+        if (root.TryGetProperty("truncated", out var truncated) &&
+            truncated.ValueKind == JsonValueKind.True) return true;
+        return root.TryGetProperty("result", out var result) &&
+            result.ValueKind == JsonValueKind.Object &&
+            result.TryGetProperty("truncated", out truncated) &&
+            truncated.ValueKind == JsonValueKind.True;
+    }
+
     private static (string Id, string Name) ReadResource(JsonElement resource, string kind)
     {
         if (resource.ValueKind != JsonValueKind.Object ||
@@ -102,7 +228,7 @@ internal sealed class CloudflareAccounts(
         return (id.GetString()!, name.GetString()!);
     }
 
-    internal static ProcessStartInfo Command(IReadOnlyList<string> arguments)
+    internal static ProcessStartInfo Command(IReadOnlyList<string> arguments, string? accountId = null)
     {
         var command = OperatingSystem.IsWindows()
             ? new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"))
@@ -113,9 +239,16 @@ internal sealed class CloudflareAccounts(
         foreach (var argument in arguments) command.ArgumentList.Add(argument);
         // Discovery must use the same vendor-managed credentials as browser login.
         command.Environment.Remove("CLOUDFLARE_API_TOKEN");
+        if (accountId is not null) command.Environment["CLOUDFLARE_ACCOUNT_ID"] = accountId;
         return command;
     }
 
     private static Task<SetupCommandResult> RunAsync(IReadOnlyList<string> arguments, CancellationToken cancellationToken) =>
         SetupCommandRunner.RunAsync(Command(arguments), null, "cf", cancellationToken);
+
+    private Task<SetupCommandResult> RunWithAccountAsync(IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken, string accountId) =>
+        run is null
+            ? SetupCommandRunner.RunAsync(Command(arguments, accountId), null, "cf", cancellationToken)
+            : run(arguments, cancellationToken);
 }

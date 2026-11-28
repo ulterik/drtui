@@ -45,6 +45,13 @@ hardcoded application behavior.
   empty account lists explicitly offer manual entry, retry, or skip without
   overwriting existing values. CLI OAuth credentials remain outside drafts;
   the scoped bootstrap API token is still a separate requirement.
+- Implemented: the Coolify/R2 setup uses existing `cf` authentication to list
+  account buckets and exact object keys. Users may explicitly create and verify
+  a bucket during endpoint configuration; selecting a bucket derives the HTTPS
+  endpoint from its account ID, and selecting an object fills the backup URI.
+  Selection does not infer a trusted SHA-256, which must still match the backup
+  inventory/upload record. The API token required by the Secrets Store provider
+  remains a separately masked, process-only input.
 - Implemented: `cloudflare_zone_id` uses the same login-first picker in guided
   setup and settings. Paginated `cf zones list` discovery is scoped to the
   selected recovery account, validates ownership, and offers domain names/IDs

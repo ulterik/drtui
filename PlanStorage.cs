@@ -59,7 +59,7 @@ internal static class PlanStorage
                 config = new JsonObject();
                 document["providers"]![name]!["config"] = config;
             }
-            if (vault.AuthMethod == "cloudflare-api-token") config["accountId"] = vault.AccountId;
+            if (Session.IsCloudflareVault(vault)) config["accountId"] = vault.AccountId;
             else if (vault.AuthMethod == "aws-cli-profile")
             {
                 config["region"] = vault.Region;

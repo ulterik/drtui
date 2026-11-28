@@ -35,6 +35,9 @@ internal sealed class Session(Plan plan)
         return vaults;
     }
 
+    internal static bool IsCloudflareVault(Vault vault) =>
+        vault.AuthMethod is "cloudflare-cli" or "cloudflare-api-token";
+
     public IReadOnlyList<Check> Check(Func<string, bool>? toolExists = null, Func<string, string?>? readEnvironment = null)
     {
         toolExists ??= ToolExists;
@@ -56,9 +59,9 @@ internal sealed class Session(Plan plan)
                     => "configure AWS region and CLI profile",
                 "cloudflare-api-token" when string.IsNullOrWhiteSpace(vault.TokenEnv)
                     => "plan must declare tokenEnv",
-                "cloudflare-api-token" when ValidateCloudflareAccountId(vault.AccountId) is not null
+                "cloudflare-cli" or "cloudflare-api-token" when ValidateCloudflareAccountId(vault.AccountId) is not null
                     => "configure a 32-character hex Cloudflare account ID",
-                "aws-cli-profile" or "cloudflare-api-token" => null,
+                "aws-cli-profile" or "cloudflare-cli" or "cloudflare-api-token" => null,
                 _ => "unsupported keyvault authentication method"
             };
             if (!Plan.Steps.Any(step => (string?)step?["uses"] == name + "/initialize") ||
@@ -66,6 +69,7 @@ internal sealed class Session(Plan plan)
                 issue = "plan must initialize the keyvault and declare secret fetch";
             var details = vault.AuthMethod switch
             {
+                "cloudflare-cli" => $"Cloudflare account: {vault.AccountId}, auth: cf CLI",
                 "cloudflare-api-token" => $"Cloudflare account: {vault.AccountId}, token env: {vault.TokenEnv}",
                 "aws-cli-profile" => $"AWS region: {vault.Region}, profile: {vault.Profile}",
                 _ => $"auth method: {vault.AuthMethod}"
@@ -88,7 +92,7 @@ internal sealed class Session(Plan plan)
         }
         var tools = new SortedSet<string>(StringComparer.Ordinal);
         if (Vaults.Values.Any(vault => vault.AuthMethod == "aws-cli-profile")) tools.Add(CliToolCatalog.Aws.Executable);
-        if (Vaults.Values.Any(vault => vault.AuthMethod == "cloudflare-api-token")) tools.Add(CliToolCatalog.Cloudflare.Executable);
+        if (Vaults.Values.Any(IsCloudflareVault)) tools.Add(CliToolCatalog.Cloudflare.Executable);
         foreach (var provider in Plan.Providers)
         {
             if (provider.Value?["requiredClis"] is JsonArray requiredClis)
@@ -121,6 +125,24 @@ internal sealed class Session(Plan plan)
                 Vaults.Values.Any(vault => vault.AuthMethod == "aws-cli-profile" &&
                     check.Label == "AWS profile " + vault.Profile)));
         return checks;
+    }
+
+    internal static string InputPhase(JsonNode? definition) =>
+        (string?)definition?["phase"] ?? "setup";
+
+    internal bool IsRecoveryInput(string name) =>
+        Plan.Inputs[name] is { } definition && InputPhase(definition) == "recovery";
+
+    internal void ApplyCloudflareAccountDefaults(string accountId)
+    {
+        if (ValidateCloudflareAccountId(accountId) is not null) return;
+        if (Plan.Inputs["cloudflare_account_id"] is not null && !Inputs.ContainsKey("cloudflare_account_id"))
+            Inputs["cloudflare_account_id"] = JsonSerializer.Serialize(accountId);
+        if (Plan.Inputs["r2_endpoint"] is not null && !Inputs.ContainsKey("r2_endpoint"))
+            Inputs["r2_endpoint"] = JsonSerializer.Serialize($"https://{accountId}.r2.cloudflarestorage.com");
+        foreach (var (name, vault) in Vaults.ToArray())
+            if (IsCloudflareVault(vault) && string.IsNullOrWhiteSpace(vault.AccountId))
+                Vaults[name] = vault with { AccountId = accountId };
     }
 
     internal static string? ValidateCloudflareAccountId(string value) =>

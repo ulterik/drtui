@@ -16,6 +16,14 @@ internal static class HostingSetup
         new("DigitalOcean", "digitalocean", "doctl", "https://docs.digitalocean.com/reference/doctl/")
     ];
 
+    internal static IReadOnlyList<HostingChoice> CompatibleChoices(Plan plan)
+    {
+        var requiresSsh = plan.Steps.Any(step => (string?)step?["uses"] == "engine/probeSSH");
+        return requiresSsh
+            ? Choices.Where(choice => choice.TargetKind != "cloudflare-container").ToArray()
+            : Choices;
+    }
+
     internal static IEnumerable<KeyValuePair<string, JsonNode?>> Providers(Plan plan) =>
         plan.Providers.Where(provider => (string?)provider.Value?["kind"] == "infrastructure" &&
             (string?)provider.Value?["config"]?["provisioning"] == "native-cli");

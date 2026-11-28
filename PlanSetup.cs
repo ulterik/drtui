@@ -66,7 +66,7 @@ internal sealed record PlanSetup(
                     string.IsNullOrWhiteSpace(vault.Region) ? "required" : null, true, false,
                     value => session.Vaults[name] = session.Vaults[name] with { Region = value ?? "" }));
             }
-            else if (vault.AuthMethod == "cloudflare-api-token")
+            else if (Session.IsCloudflareVault(vault))
             {
                 vaultSettings.Add(new SetupField(name + " / Cloudflare account ID", "text", vault.AccountId,
                     "Cloudflare account containing the plan's recovery secrets in Secrets Store.",

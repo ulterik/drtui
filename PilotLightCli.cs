@@ -1,0 +1,547 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Spectre.Console;
+
+namespace Drtui;
+
+internal sealed record CliResult(string Output, int ExitCode = 0);
+
+internal static class PilotLightCli
+{
+    internal const string DefaultPlanPath = "examples/coolify-s3-cloudflare/plan.drp.yaml";
+
+    internal static async Task<CliResult> RunAsync(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists = null,
+        Func<string, string?>? readEnvironment = null,
+        string? defaultPlanPath = null)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
+            return new CliResult(HelpText(), 0);
+
+        var verb = args[0].ToLowerInvariant();
+        var rest = args[1..];
+
+        return verb switch
+        {
+            "init" => await RunInitAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "status" => RunStatus(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "test" => RunTest(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "failover" => RunFailover(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "rollback" => RunRollback(rest, environment, defaultPlanPath),
+            _ => new CliResult($"Unknown command '{args[0]}'. Run 'drtui --help' for usage.", 1)
+        };
+    }
+
+    internal static string HelpText() => """
+        drtui — Pilot-light disaster recovery CLI
+
+        Usage:
+          drtui init [plan] [options]       Configure pilot-light settings (interactive or flags)
+          drtui status [plan] [options]     Check readiness of pilot-light config, tools, and auth
+          drtui test [plan] [options]       Dry-run and validate the recovery step graph
+          drtui failover [plan] [options]   Preview (--dry-run) or execute pilot-light failover
+          drtui rollback [plan] [options]   Preview (--dry-run) or execute rollback steps
+          drtui ui [plan-or-dir]            Open interactive terminal dashboard
+
+        Common options:
+          --account <id>          Cloudflare account ID (derives R2 endpoint & Secrets Store default)
+          --secrets-account <id>  Override Secrets Store Cloudflare account ID
+          --zone <id>             Cloudflare DNS zone ID
+          --hosting <provider>    Standby host provider (e.g. hetzner, digitalocean, or name:cli)
+          --region <value>        Standby host region
+          --size <value>          Standby host size
+          --image <value>         Standby host immutable image ID
+          --set <key=value>       Set any plan input (repeatable)
+          --to <step-id>          Stop test/failover after the given step and its dependencies
+          --dry-run               Validate and simulate without mutating infrastructure
+          --force                 Required for live failover/rollback in DR_ENV=REMOTE
+          --json                  Emit machine-readable JSON output
+          --verbose               Include extra diagnostic detail
+        """;
+
+    private sealed class ParsedArgs
+    {
+        public string? PlanPath { get; set; }
+        public string? Account { get; set; }
+        public string? SecretsAccount { get; set; }
+        public string? Zone { get; set; }
+        public string? R2Endpoint { get; set; }
+        public string? Hosting { get; set; }
+        public string? Region { get; set; }
+        public string? Size { get; set; }
+        public string? Image { get; set; }
+        public string? ToStep { get; set; }
+        public string? DraftRoot { get; set; }
+        public bool DryRun { get; set; }
+        public bool Force { get; set; }
+        public bool Json { get; set; }
+        public bool Verbose { get; set; }
+        public Dictionary<string, string> Sets { get; } = new(StringComparer.Ordinal);
+
+        public bool HasConfigFlags =>
+            Account is not null || SecretsAccount is not null || Zone is not null ||
+            R2Endpoint is not null || Hosting is not null || Region is not null ||
+            Size is not null || Image is not null || Sets.Count > 0;
+    }
+
+    private static ParsedArgs Parse(string[] args)
+    {
+        var parsed = new ParsedArgs();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            string NextValue(string flag) => i + 1 < args.Length
+                ? args[++i]
+                : throw new InvalidDataException($"Missing value for {flag}.");
+
+            switch (arg)
+            {
+                case "--account": parsed.Account = NextValue(arg); break;
+                case "--secrets-account": parsed.SecretsAccount = NextValue(arg); break;
+                case "--zone": parsed.Zone = NextValue(arg); break;
+                case "--r2-endpoint": parsed.R2Endpoint = NextValue(arg); break;
+                case "--hosting": parsed.Hosting = NextValue(arg); break;
+                case "--region": parsed.Region = NextValue(arg); break;
+                case "--size": parsed.Size = NextValue(arg); break;
+                case "--image": parsed.Image = NextValue(arg); break;
+                case "--to": parsed.ToStep = NextValue(arg); break;
+                case "--draft-root": parsed.DraftRoot = NextValue(arg); break;
+                case "--dry-run": parsed.DryRun = true; break;
+                case "--force": parsed.Force = true; break;
+                case "--json": parsed.Json = true; break;
+                case "--verbose": parsed.Verbose = true; break;
+                case "--set":
+                    var pair = NextValue(arg);
+                    var eq = pair.IndexOf('=');
+                    if (eq <= 0) throw new InvalidDataException($"Invalid --set '{pair}'. Use key=value.");
+                    parsed.Sets[pair[..eq]] = pair[(eq + 1)..];
+                    break;
+                default:
+                    if (arg.StartsWith("--", StringComparison.Ordinal))
+                        throw new InvalidDataException($"Unknown option '{arg}'.");
+                    if (parsed.PlanPath is not null)
+                        throw new InvalidDataException($"Unexpected argument '{arg}'.");
+                    parsed.PlanPath = arg;
+                    break;
+            }
+        }
+        return parsed;
+    }
+
+    private static (Session Session, string SourcePath, string? DraftPath) LoadSession(
+        string? requestedPath, string? draftRoot, string? defaultPlanPath)
+    {
+        var source = requestedPath ?? defaultPlanPath ?? DefaultPlanPath;
+        var basePlan = PlanLoader.Load(source);
+        var baseSession = new Session(basePlan);
+        var draft = PlanStorage.DraftPath(baseSession, draftRoot);
+        if (File.Exists(draft))
+        {
+            var saved = PlanLoader.Load(draft);
+            if ((string?)saved.Metadata["id"] == (string?)basePlan.Metadata["id"])
+            {
+                SyncInputPhases(basePlan, saved);
+                return (new Session(saved), source, draft);
+            }
+        }
+        return (baseSession, source, null);
+    }
+
+    internal static void SyncInputPhases(Plan sourcePlan, Plan draftPlan)
+    {
+        foreach (var (name, sourceDef) in sourcePlan.Inputs)
+        {
+            if (sourceDef?["phase"] is { } phase && draftPlan.Inputs[name] is JsonObject draftDef && draftDef["phase"] is null)
+                draftDef["phase"] = phase.DeepClone();
+        }
+        foreach (var sourceStep in sourcePlan.Steps)
+        {
+            var uses = (string?)sourceStep?["uses"];
+            if (uses is null || !uses.EndsWith("/initialize", StringComparison.Ordinal)) continue;
+            if ((string?)sourceStep?["with"]?["authConfig"]?["method"] != "cloudflare-cli") continue;
+            var draftStep = draftPlan.Steps.FirstOrDefault(step => (string?)step?["uses"] == uses);
+            if (draftStep?["with"]?["authConfig"] is JsonObject draftAuth &&
+                (string?)draftAuth["method"] == "cloudflare-api-token")
+            {
+                draftAuth["method"] = "cloudflare-cli";
+                draftAuth.Remove("parameters");
+            }
+        }
+    }
+
+    private static void ApplyOptions(Session session, ParsedArgs options)
+    {
+        if (options.Hosting is not null)
+        {
+            var hostingProvider = HostingSetup.Providers(session.Plan).FirstOrDefault();
+            if (hostingProvider.Value is null)
+                throw new InvalidDataException("This plan does not declare a configurable native-cli hosting provider.");
+            var (provider, cli) = ResolveHosting(options.Hosting);
+            HostingSetup.Configure(hostingProvider.Value, provider, cli);
+        }
+
+        if (options.Account is not null)
+        {
+            SetValidatedInput(session, "cloudflare_account_id", options.Account);
+            session.ApplyCloudflareAccountDefaults(options.Account);
+        }
+
+        if (options.R2Endpoint is not null)
+            SetValidatedInput(session, "r2_endpoint", options.R2Endpoint);
+
+        if (options.SecretsAccount is not null)
+        {
+            if (Session.ValidateCloudflareAccountId(options.SecretsAccount) is { } err)
+                throw new InvalidDataException($"Invalid --secrets-account: {err}");
+            foreach (var (name, vault) in session.Vaults.ToArray())
+                if (Session.IsCloudflareVault(vault))
+                    session.Vaults[name] = vault with { AccountId = options.SecretsAccount };
+        }
+
+        if (options.Zone is not null) SetValidatedInput(session, "cloudflare_zone_id", options.Zone);
+        if (options.Region is not null) SetValidatedInput(session, "target_region", options.Region);
+        if (options.Size is not null) SetValidatedInput(session, "target_size", options.Size);
+        if (options.Image is not null) SetValidatedInput(session, "target_image", options.Image);
+
+        foreach (var (key, value) in options.Sets)
+            SetValidatedInput(session, key, value);
+    }
+
+    private static (string Provider, string Cli) ResolveHosting(string spec)
+    {
+        var colon = spec.IndexOf(':');
+        if (colon > 0) return (spec[..colon].Trim(), spec[(colon + 1)..].Trim());
+        var known = HostingSetup.Choices.FirstOrDefault(choice =>
+            string.Equals(choice.Provider, spec, StringComparison.OrdinalIgnoreCase));
+        if (known is not null) return (known.Provider, known.Executable);
+        throw new InvalidDataException(
+            $"Unknown hosting provider '{spec}'. Use hetzner, digitalocean, or <provider>:<cli>.");
+    }
+
+    private static void SetValidatedInput(Session session, string name, string rawValue)
+    {
+        if (session.Plan.Inputs[name] is not { } definition)
+            throw new InvalidDataException($"Unknown plan input '{name}'.");
+        var type = (string)definition["type"]!;
+        var encoded = type is "string" or "path" or "ip" ? JsonSerializer.Serialize(rawValue) : rawValue;
+        if (Session.ValidateInput(type, true, encoded, (string?)definition["pattern"]) is { } error)
+            throw new InvalidDataException($"Invalid value for {name}: {error}");
+        session.Inputs[name] = encoded;
+    }
+
+    private static async Task<CliResult> RunInitAsync(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath)
+    {
+        var options = Parse(args);
+        var (session, sourcePath, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+
+        if (!options.HasConfigFlags && !options.Json && AnsiConsole.Profile.Capabilities.Interactive)
+        {
+            await PlanSetupWizard.OpenAsync(session, environment);
+            return new CliResult("", 0);
+        }
+
+        ApplyOptions(session, options);
+        var savedPath = PlanStorage.SaveDraft(session, options.DraftRoot);
+        var checks = session.Check(toolExists, readEnvironment);
+        var remaining = PlanSetupWizard.Tasks(session, checks);
+
+        if (options.Json)
+        {
+            return new CliResult(JsonSerializer.Serialize(new
+            {
+                plan = (string?)session.Plan.Metadata["id"],
+                source = sourcePath,
+                savedDraft = savedPath,
+                ready = remaining.Count == 0,
+                remainingSetup = remaining.Select(task => new { task.Kind, task.Label })
+            }), 0);
+        }
+
+        var lines = new List<string> { $"Saved pilot-light config: {savedPath}" };
+        if (remaining.Count == 0)
+            lines.Add("Status: ready. Next: run 'drtui status' or 'drtui test --dry-run'.");
+        else
+        {
+            lines.Add($"Remaining setup ({remaining.Count}): " +
+                string.Join(", ", remaining.Select(task => task.Label)));
+            lines.Add("Next: pass remaining flags to 'drtui init' or run 'drtui status'.");
+        }
+        return new CliResult(string.Join(Environment.NewLine, lines), 0);
+    }
+
+    private static CliResult RunStatus(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath)
+    {
+        var options = Parse(args);
+        var (session, sourcePath, draftPath) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        var checks = session.Check(toolExists, readEnvironment);
+        var setupTasks = PlanSetupWizard.Tasks(session, checks);
+        var tools = checks.Where(check => check.Label.StartsWith("CLI ", StringComparison.Ordinal)).ToArray();
+        var auth = checks.Where(check => check.Label.StartsWith("Environment ", StringComparison.Ordinal)).ToArray();
+        var compatibility = checks.Where(check => check.Label.StartsWith("target compatibility ", StringComparison.Ordinal) &&
+            check.Error is not null).ToArray();
+        var recoveryInputs = session.Plan.Inputs
+            .Where(item => Session.InputPhase(item.Value) == "recovery")
+            .Select(item => new
+            {
+                name = item.Key,
+                configured = session.Inputs.ContainsKey(item.Key)
+            })
+            .OrderBy(item => item.name, StringComparer.Ordinal)
+            .ToArray();
+
+        var configMissing = setupTasks.Where(task => task.Kind is "hosting" or "field" or "guidance").ToArray();
+        var missingTools = tools.Where(check => check.Error is not null).ToArray();
+        var missingAuth = auth.Where(check => check.Error is not null).ToArray();
+        var ready = setupTasks.Count == 0 && compatibility.Length == 0;
+
+        if (options.Json)
+        {
+            return new CliResult(JsonSerializer.Serialize(new
+            {
+                environment = environment.State.ToString().ToUpperInvariant(),
+                plan = (string?)session.Plan.Metadata["id"],
+                name = (string?)session.Plan.Metadata["name"],
+                version = (string?)session.Plan.Metadata["version"],
+                source = sourcePath,
+                draft = draftPath,
+                ready,
+                liveExecution = false,
+                missingSetup = setupTasks.Select(task => new
+                {
+                    task.Kind,
+                    task.Label,
+                    reason = task.Field?.Error ?? checks.FirstOrDefault(c => c.Label == task.Label)?.Error
+                }),
+                compatibility = compatibility.Select(c => new { c.Label, c.Error }),
+                tools = tools.Select(t => new { tool = t.Label[4..], ok = t.Error is null }),
+                auth = auth.Select(a => new { variable = a.Label[12..], ok = a.Error is null }),
+                recoveryInputs
+            }), ready ? 0 : 1);
+        }
+
+        var lines = new List<string>
+        {
+            $"Plan:      {(string?)session.Plan.Metadata["name"]} ({(string?)session.Plan.Metadata["id"]} v{(string?)session.Plan.Metadata["version"]})",
+            $"Env:       {environment.State.ToString().ToUpperInvariant()}" + (draftPath is not null ? $"  (draft: {draftPath})" : ""),
+            $"Config:    {(configMissing.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", configMissing.Select(t => t.Label))})")}",
+            $"Tools:     {(missingTools.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", missingTools.Select(t => t.Label[4..]))})")}",
+            $"Auth:      {(missingAuth.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", missingAuth.Select(a => a.Label[12..]))})")}"
+        };
+        if (recoveryInputs.Length > 0)
+        {
+            var setCount = recoveryInputs.Count(item => item.configured);
+            lines.Add($"Snapshots: {setCount}/{recoveryInputs.Length} set (resolved at test/failover time)");
+        }
+        foreach (var blocker in compatibility)
+            lines.Add($"Target:    INCOMPATIBLE ({blocker.Error})");
+        if (options.Verbose)
+            lines.Add("Execution: dry-run & DAG validation ready; live provider host not yet implemented.");
+        lines.Add(ready
+            ? "Next:      run 'drtui test --dry-run' to rehearse the pilot light."
+            : "Next:      run 'drtui init' to finish missing pilot-light settings.");
+
+        return new CliResult(string.Join(Environment.NewLine, lines), ready ? 0 : 1);
+    }
+
+    private static CliResult RunTest(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath)
+    {
+        var options = Parse(args);
+        var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        ApplyOptions(session, options);
+
+        var orderedIds = ResolveExecutionSteps(session.Plan, options.ToStep);
+        var checks = session.Check(toolExists, readEnvironment);
+        var missingSetup = PlanSetupWizard.Tasks(session, checks)
+            .Where(task => task.Kind is "hosting" or "field" or "guidance")
+            .ToArray();
+        var compatibility = checks.Where(check => check.Label.StartsWith("target compatibility ", StringComparison.Ordinal) &&
+            check.Error is not null).ToArray();
+
+        var stepMap = session.Plan.Steps.ToDictionary(step => (string)step!["id"]!, step => step!, StringComparer.Ordinal);
+        var steps = orderedIds.Select(id =>
+        {
+            var step = stepMap[id];
+            var uses = (string?)step["uses"] ?? "";
+            var name = (string?)step["name"] ?? id;
+            var tx = (string?)step["transaction"];
+            return new { id, name, uses, transaction = tx, status = "dry-run-ok" };
+        }).ToArray();
+
+        var ok = missingSetup.Length == 0 && compatibility.Length == 0;
+        var mode = "dry-run";
+        if (options.Json)
+        {
+            return new CliResult(JsonSerializer.Serialize(new
+            {
+                mode,
+                environment = environment.State.ToString().ToUpperInvariant(),
+                plan = (string?)session.Plan.Metadata["id"],
+                toStep = options.ToStep,
+                ok,
+                missingSetup = missingSetup.Select(t => t.Label),
+                compatibility = compatibility.Select(c => c.Error),
+                stepsExecuted = steps.Length,
+                steps
+            }), ok ? 0 : 1);
+        }
+
+        var lines = new List<string>
+        {
+            $"Pilot-light test ({mode}): {(string?)session.Plan.Metadata["id"]}" +
+                (options.ToStep is not null ? $" (up to '{options.ToStep}')" : "")
+        };
+        if (!ok)
+        {
+            if (missingSetup.Length > 0)
+                lines.Add("Blocked — missing setup: " + string.Join(", ", missingSetup.Select(t => t.Label)));
+            foreach (var blocker in compatibility)
+                lines.Add("Blocked — " + blocker.Error);
+            return new CliResult(string.Join(Environment.NewLine, lines), 1);
+        }
+
+        for (var index = 0; index < steps.Length; index++)
+        {
+            var step = steps[index];
+            var txSuffix = step.transaction is not null ? $" [tx:{step.transaction}]" : "";
+            lines.Add($"  {index + 1}. [OK] {step.id} ({step.uses}){txSuffix}");
+        }
+        lines.Add($"PASS: {steps.Length} step(s) validated in dry-run (no infrastructure or DNS changed).");
+        return new CliResult(string.Join(Environment.NewLine, lines), 0);
+    }
+
+    private static CliResult RunFailover(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath)
+    {
+        var options = Parse(args);
+        var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        ApplyOptions(session, options);
+
+        var orderedIds = ResolveExecutionSteps(session.Plan, options.ToStep);
+        var checks = session.Check(toolExists, readEnvironment);
+        var missingAll = PlanSetupWizard.Tasks(session, checks, includeRecoveryInputs: true).ToArray();
+        var compatibility = checks.Where(check => check.Label.StartsWith("target compatibility ", StringComparison.Ordinal) &&
+            check.Error is not null).ToArray();
+
+        if (options.DryRun)
+        {
+            var ready = missingAll.Length == 0 && compatibility.Length == 0;
+            if (options.Json)
+            {
+                return new CliResult(JsonSerializer.Serialize(new
+                {
+                    mode = "failover-dry-run",
+                    environment = environment.State.ToString().ToUpperInvariant(),
+                    plan = (string?)session.Plan.Metadata["id"],
+                    ready,
+                    missing = missingAll.Select(t => t.Label),
+                    compatibility = compatibility.Select(c => c.Error),
+                    steps = orderedIds
+                }), ready ? 0 : 1);
+            }
+
+            if (!ready)
+            {
+                var reasons = missingAll.Select(t => t.Label).Concat(compatibility.Select(c => c.Error!));
+                return new CliResult("Failover dry-run blocked: " + string.Join(", ", reasons), 1);
+            }
+            return new CliResult($"Failover dry-run ready: {orderedIds.Length} step(s) validated ({string.Join(" -> ", orderedIds)}).", 0);
+        }
+
+        if (environment.FailoverError is { } localError)
+            return FormatError(options.Json, localError, "--force");
+        if (!options.Force)
+            return FormatError(options.Json, "DR_ERR_04: Production actions require --force and confirmation.", "--force");
+        if (missingAll.Length > 0 || compatibility.Length > 0)
+        {
+            var reasons = missingAll.Select(t => t.Label).Concat(compatibility.Select(c => c.Error!));
+            return FormatError(options.Json, "Failover blocked: " + string.Join(", ", reasons));
+        }
+        return FormatError(options.Json, "DR_ERR_05: Provider host not implemented; live recovery is unavailable.", "--force");
+    }
+
+    private static CliResult RunRollback(string[] args, DrEnvironment environment, string? defaultPlanPath)
+    {
+        var options = Parse(args);
+        var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        var orderedIds = PlanLoader.ValidateDependencies(session.Plan.Steps);
+        var stepMap = session.Plan.Steps.ToDictionary(step => (string)step!["id"]!, step => step!, StringComparer.Ordinal);
+        var rollbackSteps = orderedIds
+            .Where(id => stepMap[id]["transaction"] is not null)
+            .Reverse()
+            .Select(id => new { id, uses = (string?)stepMap[id]["uses"] ?? "", transaction = (string)stepMap[id]["transaction"]! })
+            .ToArray();
+
+        if (options.DryRun)
+        {
+            if (options.Json)
+            {
+                return new CliResult(JsonSerializer.Serialize(new
+                {
+                    mode = "rollback-dry-run",
+                    plan = (string?)session.Plan.Metadata["id"],
+                    steps = rollbackSteps
+                }), 0);
+            }
+            if (rollbackSteps.Length == 0)
+                return new CliResult("No transactional rollback steps declared in this plan.", 0);
+            var lines = new List<string> { $"Rollback dry-run ({rollbackSteps.Length} transactional step(s), reverse order):" };
+            foreach (var step in rollbackSteps)
+                lines.Add($"  - {step.id} ({step.uses}) [tx:{step.transaction}]");
+            return new CliResult(string.Join(Environment.NewLine, lines), 0);
+        }
+
+        if (environment.FailoverError is { } localError)
+            return FormatError(options.Json, localError, "--force");
+        if (!options.Force)
+            return FormatError(options.Json, "DR_ERR_04: Production actions require --force and confirmation.", "--force");
+        return FormatError(options.Json, "DR_ERR_05: Provider host not implemented; live recovery is unavailable.", "--force");
+    }
+
+    internal static string[] ResolveExecutionSteps(Plan plan, string? toStep)
+    {
+        var ordered = PlanLoader.ValidateDependencies(plan.Steps);
+        if (string.IsNullOrWhiteSpace(toStep)) return ordered;
+
+        var stepMap = plan.Steps.ToDictionary(step => (string)step!["id"]!, step => step!, StringComparer.Ordinal);
+        if (!stepMap.ContainsKey(toStep))
+            throw new InvalidDataException($"Unknown step '{toStep}'.");
+
+        var closure = new HashSet<string>(StringComparer.Ordinal);
+        var stack = new Stack<string>();
+        stack.Push(toStep);
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            if (!closure.Add(current)) continue;
+            foreach (var dep in stepMap[current]["needs"]?.AsArray() ?? new JsonArray())
+                stack.Push((string)dep!);
+        }
+        return ordered.Where(closure.Contains).ToArray();
+    }
+
+    private static CliResult FormatError(bool json, string message, string? requiredFlag = null) =>
+        json
+            ? new CliResult(JsonSerializer.Serialize(new { error = message, requiredFlag }), 1)
+            : new CliResult(message, 1);
+}

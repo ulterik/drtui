@@ -82,6 +82,104 @@ public class CloudflareAccountsTests
     }
 
     [Fact]
+    public async Task R2DiscoveryListsBucketsAndObjectKeysUsingTheSelectedAccount()
+    {
+        var accountId = new string('a', 32);
+        var calls = new List<string[]>();
+        var accounts = new CloudflareAccounts((arguments, _) =>
+        {
+            calls.Add(arguments.ToArray());
+            return Task.FromResult(arguments[0] switch
+            {
+                "r2" when arguments[1] == "buckets" => new SetupCommandResult(0,
+                    """{"buckets":[{"name":"coolify-backups"},{"name":"database-backups"}]}"""),
+                "r2" => new SetupCommandResult(0,
+                    """{"objects":[{"key":"recovery/manifest.json"},{"key":"recovery/state.tar.zst"}],"truncated":false}"""),
+                _ => throw new InvalidOperationException("Unexpected command.")
+            });
+        });
+
+        var buckets = await accounts.DiscoverR2BucketsAsync(accountId);
+        var objects = await accounts.DiscoverR2ObjectsAsync(accountId, "coolify-backups");
+
+        Assert.Equal(new[] { "coolify-backups", "database-backups" }, buckets.Select(bucket => bucket.Name));
+        Assert.Equal(new[] { "recovery/manifest.json", "recovery/state.tar.zst" }, objects.Select(item => item.Key));
+        Assert.Equal(new[] { "r2", "buckets", "list" }, calls[0]);
+        Assert.Equal(new[] { "r2", "objects", "list", "--bucket-name", "coolify-backups" }, calls[1]);
+    }
+
+    [Fact]
+    public async Task R2BucketCreationUsesSelectedAccountAndVerifiesTheNewBucket()
+    {
+        var accountId = new string('a', 32);
+        var calls = new List<string[]>();
+        var accounts = new CloudflareAccounts((arguments, _) =>
+        {
+            calls.Add(arguments.ToArray());
+            return Task.FromResult(arguments[2] switch
+            {
+                "create" => new SetupCommandResult(0, ""),
+                "list" => new SetupCommandResult(0, """{"buckets":[{"name":"new-backups"}]}"""),
+                _ => throw new InvalidOperationException("Unexpected command.")
+            });
+        });
+
+        var bucket = await accounts.CreateR2BucketAsync(accountId, "new-backups");
+
+        Assert.Equal("new-backups", bucket.Name);
+        Assert.Equal(new[] { "r2", "buckets", "create", "--name", "new-backups" }, calls[0]);
+        Assert.Equal(new[] { "r2", "buckets", "list" }, calls[1]);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ab")]
+    [InlineData("-invalid")]
+    [InlineData("invalid-")]
+    [InlineData("Uppercase")]
+    [InlineData("contains_underscore")]
+    [InlineData("contains space")]
+    public async Task R2BucketCreationRejectsInvalidNamesBeforeCallingCf(string name)
+    {
+        var accounts = new CloudflareAccounts((_, _) =>
+            throw new InvalidOperationException("Invalid bucket names must not invoke cf."));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            accounts.CreateR2BucketAsync(new string('a', 32), name));
+    }
+
+    [Theory]
+    [InlineData("""{"buckets":[{"name":""}]}""", true)]
+    [InlineData("""{"objects":[{"key":""}]}""", false)]
+    public async Task R2DiscoveryRejectsInvalidEntries(string response, bool bucketResponse)
+    {
+        var accounts = new CloudflareAccounts((_, _) => Task.FromResult(new SetupCommandResult(0, response)));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => bucketResponse
+            ? accounts.DiscoverR2BucketsAsync(new string('a', 32))
+            : accounts.DiscoverR2ObjectsAsync(new string('a', 32), "backups"));
+        Assert.Contains("invalid R2", error.Message);
+        Assert.DoesNotContain(response, error.Message);
+    }
+
+    [Fact]
+    public async Task R2ObjectDiscoveryRejectsTruncatedListsInsteadOfOfferingPartialResults()
+    {
+        var accounts = new CloudflareAccounts((_, _) => Task.FromResult(new SetupCommandResult(0,
+            """{"objects":[{"key":"state.tar.zst"}],"truncated":true}""")));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            accounts.DiscoverR2ObjectsAsync(new string('a', 32), "backups"));
+        Assert.Contains("partial", error.Message);
+    }
+
+    [Fact]
+    public void R2CommandsUseSelectedAccountWithoutInheritingTheBootstrapToken()
+    {
+        var accountId = new string('b', 32);
+        var command = CloudflareAccounts.Command(["r2", "buckets", "list"], accountId);
+        Assert.Equal(accountId, command.Environment["CLOUDFLARE_ACCOUNT_ID"]);
+        Assert.False(command.Environment.ContainsKey("CLOUDFLARE_API_TOKEN"));
+    }
+
+    [Fact]
     public async Task CancellationIsPassedToTheCliRunner()
     {
         using var cancellation = new CancellationTokenSource();
