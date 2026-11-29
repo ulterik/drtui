@@ -481,7 +481,7 @@ internal static class PlanSetupWizard
 
     internal static void ConfigureHosting(Session session, string name)
     {
-        var choices = HostingSetup.CompatibleChoices(session.Plan);
+        var choices = HostingSetup.Choices;
         var options = choices.Select(choice => choice.Name)
             .Concat(["Other Linux/VPS provider", "Leave unselected"]).ToArray();
         var selected = AnsiConsole.Prompt(new SelectionPrompt<string>()

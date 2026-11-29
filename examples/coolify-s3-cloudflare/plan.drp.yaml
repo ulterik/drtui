@@ -23,7 +23,7 @@ inputs:
     required: true
   target_image:
     type: string
-    description: Exact immutable Ubuntu image ID supported by the selected hosting provider; do not select latest.
+    description: Exact immutable Linux OS image ID (e.g. Debian or Ubuntu) supported by the selected hosting provider; do not select latest.
     required: true
   r2_endpoint:
     type: string

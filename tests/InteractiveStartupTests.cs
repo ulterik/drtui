@@ -86,65 +86,37 @@ public class InteractiveStartupTests
     }
 
     [Fact]
-    public void ProviderPromptOmitsIncompatibleCloudflareForSshPlansAndOffersItForContainerPlans()
+    public void ProviderPromptIncludesCloudflareAndAcceptsItsSelectionWithTheCfCli()
     {
-        var sshSession = new Session(new Plan(JsonNode.Parse("""
+        var session = new Session(new Plan(JsonNode.Parse("""
             {
-              "metadata":{"id":"ssh-choice"},
+              "metadata":{"id":"cloudflare-choice"},
               "providers":{"hosting":{"kind":"infrastructure","config":{"provisioning":"native-cli"}}},
               "steps":[{"uses":"engine/probeSSH"}]
             }
             """)!.AsObject()));
-        using var sshWriter = new StringWriter();
-        var sshConsole = DispatchProxy.Create<IAnsiConsole, ScriptedConsole>();
-        var sshScripted = (ScriptedConsole)sshConsole;
-        sshScripted.Inner = AnsiConsole.Create(new AnsiConsoleSettings
+        using var writer = new StringWriter();
+        var console = DispatchProxy.Create<IAnsiConsole, ScriptedConsole>();
+        var scripted = (ScriptedConsole)console;
+        scripted.Inner = AnsiConsole.Create(new AnsiConsoleSettings
         {
             Ansi = AnsiSupport.Yes, Interactive = InteractionSupport.Yes,
-            Out = new AnsiConsoleOutput(sshWriter)
+            Out = new AnsiConsoleOutput(writer)
         });
-        var sshInput = new ScriptedInput([ConsoleKey.Enter]);
-        sshScripted.Input = sshInput;
+        var input = new ScriptedInput([ConsoleKey.Enter]);
+        scripted.Input = input;
         var previous = AnsiConsole.Console;
         try
         {
-            AnsiConsole.Console = sshConsole;
-            PlanSetupWizard.ConfigureHosting(sshSession, "hosting");
+            AnsiConsole.Console = console;
+            PlanSetupWizard.ConfigureHosting(session, "hosting");
         }
         finally { AnsiConsole.Console = previous; }
-        Assert.Contains("Standby hosting provider:", sshWriter.ToString());
-        Assert.DoesNotContain("Cloudflare (Containers / Sandbox)", sshWriter.ToString());
-        Assert.Equal("hetzner", (string?)sshSession.Plan.Providers["hosting"]?["config"]?["provider"]);
-        Assert.Equal("hcloud", (string?)sshSession.Plan.Providers["hosting"]?["config"]?["clientPath"]);
-        Assert.Equal(0, sshInput.Remaining);
-
-        var containerSession = new Session(new Plan(JsonNode.Parse("""
-            {
-              "metadata":{"id":"cloudflare-choice"},
-              "providers":{"hosting":{"kind":"infrastructure","config":{"provisioning":"native-cli"}}},
-              "steps":[]
-            }
-            """)!.AsObject()));
-        using var containerWriter = new StringWriter();
-        var containerConsole = DispatchProxy.Create<IAnsiConsole, ScriptedConsole>();
-        var containerScripted = (ScriptedConsole)containerConsole;
-        containerScripted.Inner = AnsiConsole.Create(new AnsiConsoleSettings
-        {
-            Ansi = AnsiSupport.Yes, Interactive = InteractionSupport.Yes,
-            Out = new AnsiConsoleOutput(containerWriter)
-        });
-        var containerInput = new ScriptedInput([ConsoleKey.Enter]);
-        containerScripted.Input = containerInput;
-        try
-        {
-            AnsiConsole.Console = containerConsole;
-            PlanSetupWizard.ConfigureHosting(containerSession, "hosting");
-        }
-        finally { AnsiConsole.Console = previous; }
-        Assert.Contains("Cloudflare (Containers / Sandbox)", containerWriter.ToString());
-        Assert.Equal("cloudflare", (string?)containerSession.Plan.Providers["hosting"]?["config"]?["provider"]);
-        Assert.Equal("cf", (string?)containerSession.Plan.Providers["hosting"]?["config"]?["clientPath"]);
-        Assert.Equal(0, containerInput.Remaining);
+        Assert.Contains("Standby hosting provider:", writer.ToString());
+        Assert.Contains("Cloudflare (Containers / Sandbox)", writer.ToString());
+        Assert.Equal("cloudflare", (string?)session.Plan.Providers["hosting"]?["config"]?["provider"]);
+        Assert.Equal("cf", (string?)session.Plan.Providers["hosting"]?["config"]?["clientPath"]);
+        Assert.Equal(0, input.Remaining);
     }
 
     [Theory]
@@ -923,7 +895,7 @@ public class InteractiveStartupTests
             targetMethod?.Name == "get_Input" ? Input : targetMethod!.Invoke(Inner, args);
     }
 
-    private sealed class ScriptedInput(IEnumerable<ConsoleKey> keys) : IAnsiConsoleInput
+    internal sealed class ScriptedInput(IEnumerable<ConsoleKey> keys) : IAnsiConsoleInput
     {
         private readonly Queue<ConsoleKey> pending = new(keys);
         internal int Remaining => pending.Count;

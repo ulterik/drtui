@@ -6,6 +6,11 @@ try
     var argsList = Environment.GetCommandLineArgs().Skip(1).ToArray();
     var environment = DrEnvironment.FromValue(Environment.GetEnvironmentVariable("DR_ENV"));
     var first = argsList.FirstOrDefault();
+    if (first == "drill")
+    {
+        var planArg = argsList.Length > 1 ? argsList[1] : null;
+        return await GuidedDrTest.RunAsync(environment, planArg);
+    }
     if (first is "init" or "status" or "test" or "failover" or "rollback" or "help" or "--help" or "-h")
     {
         var result = await PilotLightCli.RunAsync(argsList, environment);
@@ -32,8 +37,10 @@ try
     var checkOnly = first == "check";
     var explicitUi = first == "ui";
     var root = (checkOnly || explicitUi ? argsList.Skip(1) : argsList).FirstOrDefault() ?? "examples";
-    if (argsList.Length == 0 && !AnsiConsole.Profile.Capabilities.Interactive)
+    if (argsList.Length == 0)
     {
+        if (AnsiConsole.Profile.Capabilities.Interactive)
+            return await GuidedDrTest.RunAsync(environment);
         Console.WriteLine(PilotLightCli.HelpText());
         return 0;
     }

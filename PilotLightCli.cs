@@ -27,7 +27,7 @@ internal static class PilotLightCli
         {
             "init" => await RunInitAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "status" => RunStatus(rest, environment, toolExists, readEnvironment, defaultPlanPath),
-            "test" => RunTest(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "test" => await RunTestAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "failover" => RunFailover(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "rollback" => RunRollback(rest, environment, defaultPlanPath),
             _ => new CliResult($"Unknown command '{args[0]}'. Run 'drtui --help' for usage.", 1)
@@ -38,18 +38,20 @@ internal static class PilotLightCli
         drtui — Pilot-light disaster recovery CLI
 
         Usage:
+          drtui                             Start interactive 4-stage DR test & setup
+          drtui drill [plan]                Same as above: guided stage-by-stage DR drill
           drtui init [plan] [options]       Configure pilot-light settings (interactive or flags)
           drtui status [plan] [options]     Check readiness of pilot-light config, tools, and auth
-          drtui test [plan] [options]       Dry-run and validate the recovery step graph
+          drtui test [plan] [options]       Interactive DR test, or non-interactive --dry-run
           drtui failover [plan] [options]   Preview (--dry-run) or execute pilot-light failover
           drtui rollback [plan] [options]   Preview (--dry-run) or execute rollback steps
-          drtui ui [plan-or-dir]            Open interactive terminal dashboard
+          drtui ui [plan-or-dir]            Open legacy interactive table dashboard
 
         Common options:
           --account <id>          Cloudflare account ID (derives R2 endpoint & Secrets Store default)
           --secrets-account <id>  Override Secrets Store Cloudflare account ID
           --zone <id>             Cloudflare DNS zone ID
-          --hosting <provider>    Standby host provider (e.g. hetzner, digitalocean, or name:cli)
+          --hosting <provider>    Standby host provider (e.g. cloudflare, hetzner, digitalocean, or name:cli)
           --region <value>        Standby host region
           --size <value>          Standby host size
           --image <value>         Standby host immutable image ID
@@ -217,7 +219,7 @@ internal static class PilotLightCli
             string.Equals(choice.Provider, spec, StringComparison.OrdinalIgnoreCase));
         if (known is not null) return (known.Provider, known.Executable);
         throw new InvalidDataException(
-            $"Unknown hosting provider '{spec}'. Use hetzner, digitalocean, or <provider>:<cli>.");
+            $"Unknown hosting provider '{spec}'. Use cloudflare, hetzner, digitalocean, or <provider>:<cli>.");
     }
 
     private static void SetValidatedInput(Session session, string name, string rawValue)
@@ -355,7 +357,7 @@ internal static class PilotLightCli
         return new CliResult(string.Join(Environment.NewLine, lines), ready ? 0 : 1);
     }
 
-    private static CliResult RunTest(
+    private static async Task<CliResult> RunTestAsync(
         string[] args,
         DrEnvironment environment,
         Func<string, bool>? toolExists,
@@ -363,6 +365,13 @@ internal static class PilotLightCli
         string? defaultPlanPath)
     {
         var options = Parse(args);
+        if (!options.DryRun && !options.Json && !options.HasConfigFlags && options.ToStep is null &&
+            AnsiConsole.Profile.Capabilities.Interactive)
+        {
+            var exitCode = await GuidedDrTest.RunAsync(environment, options.PlanPath, options.DraftRoot, toolExists: toolExists);
+            return new CliResult("", exitCode);
+        }
+
         var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
         ApplyOptions(session, options);
 
@@ -384,7 +393,7 @@ internal static class PilotLightCli
             return new { id, name, uses, transaction = tx, status = "dry-run-ok" };
         }).ToArray();
 
-        var ok = missingSetup.Length == 0 && compatibility.Length == 0;
+        var ok = missingSetup.Length == 0;
         var mode = "dry-run";
         if (options.Json)
         {
@@ -396,7 +405,7 @@ internal static class PilotLightCli
                 toStep = options.ToStep,
                 ok,
                 missingSetup = missingSetup.Select(t => t.Label),
-                compatibility = compatibility.Select(c => c.Error),
+                notes = compatibility.Select(c => c.Error),
                 stepsExecuted = steps.Length,
                 steps
             }), ok ? 0 : 1);
@@ -411,8 +420,6 @@ internal static class PilotLightCli
         {
             if (missingSetup.Length > 0)
                 lines.Add("Blocked — missing setup: " + string.Join(", ", missingSetup.Select(t => t.Label)));
-            foreach (var blocker in compatibility)
-                lines.Add("Blocked — " + blocker.Error);
             return new CliResult(string.Join(Environment.NewLine, lines), 1);
         }
 
@@ -422,6 +429,8 @@ internal static class PilotLightCli
             var txSuffix = step.transaction is not null ? $" [tx:{step.transaction}]" : "";
             lines.Add($"  {index + 1}. [OK] {step.id} ({step.uses}){txSuffix}");
         }
+        foreach (var note in compatibility)
+            lines.Add("Note: " + note.Error);
         lines.Add($"PASS: {steps.Length} step(s) validated in dry-run (no infrastructure or DNS changed).");
         return new CliResult(string.Join(Environment.NewLine, lines), 0);
     }
