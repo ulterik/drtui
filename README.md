@@ -20,7 +20,14 @@ dotnet run -- status
 dotnet run -- test --dry-run
 dotnet run -- test --dry-run --to fetch_secrets
 
-# 4. Preview failover or rollback
+# 4. Run a wet run (spin up standby instance, restore data, update local hosts file, then optionally tear down)
+dotnet run -- wet-run --set coolify_state_uri=s3://bucket/state.tar.zst --set coolify_state_sha256=<sha256> --set recovery_manifest_uri=s3://bucket/manifest.json --set recovery_manifest_sha256=<sha256>
+# Or interactively choose "Wet run" in the 4-stage drill:
+dotnet run -- drill
+# When finished testing the remote instance, tear it down and revert the local hosts file:
+dotnet run -- teardown
+
+# 5. Preview failover or rollback
 dotnet run -- failover --dry-run --set coolify_state_uri=s3://bucket/state.tar.zst --set coolify_state_sha256=<sha256> --set recovery_manifest_uri=s3://bucket/manifest.json --set recovery_manifest_sha256=<sha256>
 dotnet run -- rollback --dry-run
 

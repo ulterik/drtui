@@ -216,7 +216,10 @@ internal static class GuidedDrTest
         string? draftRoot = null,
         CloudflareAccounts? cloudflareAccounts = null,
         Func<string, bool>? toolExists = null,
-        Func<string, Task>? login = null)
+        Func<string, Task>? login = null,
+        string? hostsFilePath = null,
+        string? wetRunStateRoot = null,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand = null)
     {
         if (!AnsiConsole.Profile.Capabilities.Interactive)
             throw new InvalidDataException("Interactive DR test requires a terminal. Use 'drtui test --dry-run' or 'drtui status' in non-interactive shells.");
@@ -242,12 +245,26 @@ internal static class GuidedDrTest
             }
         }
 
+        // If a previous wet run is still active for this plan, offer immediate teardown first
+        var effectiveWetRunStateRoot = wetRunStateRoot ?? (draftRoot is not null ? Path.Combine(draftRoot, "wet-runs") : null);
+        var planId = (string?)session.Plan.Metadata["id"] ?? "";
+        var activeWetRun = !string.IsNullOrWhiteSpace(planId) ? WetRunState.Load(planId, effectiveWetRunStateRoot) : null;
+        if (activeWetRun is not null)
+        {
+            RenderActiveWetRunPanel(activeWetRun);
+            if (AnsiConsole.Confirm("Tear down this active wet-run instance and revert local hosts file now?", true))
+            {
+                return await RunInteractiveTeardownAsync(activeWetRun, effectiveWetRunStateRoot, runCommand);
+            }
+        }
+
         var testScope = SelectTestScope(session.Plan);
-        var includeSnapshots = testScope == "full";
+        var isWetRun = testScope == "wet-run";
+        var includeSnapshots = testScope is "full" or "wet-run";
         var toStep = testScope == "prefix" ? SelectMilestoneStep(session.Plan) : null;
 
         if (HostingSetup.Providers(session.Plan).Any())
-            ConfigureBestFitHosting(session);
+            ConfigureBestFitHosting(session, isWetRun);
 
         SaveQuietly(session, draftRoot);
 
@@ -265,7 +282,7 @@ internal static class GuidedDrTest
         }
 
         // Stage 4: Run DR Test
-        RenderStageHeader(4, 4, "Run Pilot-Light DR Test");
+        RenderStageHeader(4, 4, isWetRun ? "Run Pilot-Light Wet Run" : "Run Pilot-Light DR Test");
         var checks = session.Check(toolExists);
         var stages = EvaluateStages(session, checks, includeSnapshots);
         RenderStageChecklist(stages);
@@ -275,6 +292,11 @@ internal static class GuidedDrTest
         {
             AnsiConsole.MarkupLine("[yellow]Some required items are still incomplete.[/] Run [aqua]drtui drill[/] again or [aqua]drtui status[/] to review.");
             return 1;
+        }
+
+        if (isWetRun)
+        {
+            return await RunInteractiveWetRunAsync(session, draftPath, hostsFilePath, effectiveWetRunStateRoot, toolExists, runCommand);
         }
 
         if (!AnsiConsole.Confirm("Run the pilot-light dry-run drill now? (No servers or DNS will be changed)", true))
@@ -300,7 +322,7 @@ internal static class GuidedDrTest
         AnsiConsole.Write(new Panel(
             $"[green bold]DR TEST PASSED[/] — validated {totalSteps} step(s) across {phases.Count} phase(s) in dry-run.\n" +
             $"[grey]Saved config:[/] {Markup.Escape(draftPath)}\n" +
-            $"[grey]Next:[/] [aqua]drtui status[/] | [aqua]drtui test --dry-run[/] | [aqua]drtui rollback --dry-run[/]")
+            $"[grey]Next:[/] [aqua]drtui status[/] | [aqua]drtui test --dry-run[/] | [aqua]drtui test --wet-run[/]")
             .Border(BoxBorder.Rounded)
             .BorderColor(Color.Green));
 
@@ -366,12 +388,16 @@ internal static class GuidedDrTest
         const string safeDryRun = "Safe dry-run (recommended — validates config & full recovery graph, no snapshot hashes needed)";
         const string prefixDryRun = "Milestone dry-run (stop at a specific recovery step, e.g. verify_target)";
         const string fullCheck = "Full failover readiness check (includes selecting R2 backup & manifest objects)";
+        const string wetRun = "Wet run (start backup instance, restore data, set local hosts file for testing, then optional teardown)";
 
         var choice = AnsiConsole.Prompt(new SelectionPrompt<string>()
             .Title("[aqua]1.2[/] How thorough should this DR test be?")
-            .AddChoices(safeDryRun, prefixDryRun, fullCheck));
+            .AddChoices(safeDryRun, prefixDryRun, fullCheck, wetRun));
 
-        return choice == fullCheck ? "full" : choice == prefixDryRun ? "prefix" : "dry-run";
+        return choice == wetRun ? "wet-run"
+            : choice == fullCheck ? "full"
+            : choice == prefixDryRun ? "prefix"
+            : "dry-run";
     }
 
     private static string SelectMilestoneStep(Plan plan)
@@ -387,14 +413,20 @@ internal static class GuidedDrTest
         return chosen.Split(" — ")[0];
     }
 
-    private static void ConfigureBestFitHosting(Session session)
+    private static void ConfigureBestFitHosting(Session session, bool isWetRun = false)
     {
         var hostingEntry = HostingSetup.Providers(session.Plan).First();
         var currentProvider = (string?)hostingEntry.Value?["config"]?["provider"];
 
         if (!string.IsNullOrWhiteSpace(currentProvider))
         {
-            if (AnsiConsole.Confirm($"[aqua]1.3[/] Keep standby host provider [green]{Markup.Escape(currentProvider)}[/]?", true))
+            var compatIssue = HostingSetup.CompatibilityIssue(session.Plan, hostingEntry.Value!);
+            if (isWetRun && compatIssue is not null)
+            {
+                AnsiConsole.MarkupLine($"[yellow]Note:[/] {Markup.Escape(compatIssue)}");
+                AnsiConsole.MarkupLine("[yellow]Choose a Linux VPS provider (Hetzner or DigitalOcean) for a live wet run.[/]");
+            }
+            else if (AnsiConsole.Confirm($"[aqua]1.3[/] Keep standby host provider [green]{Markup.Escape(currentProvider)}[/]?", true))
                 return;
         }
 
@@ -410,6 +442,167 @@ internal static class GuidedDrTest
         var cli = preset?.Cli ?? AnsiConsole.Ask<string>("Provider CLI executable (e.g. linode-cli):");
         HostingSetup.Configure(hostingEntry.Value!, provider, cli);
         AnsiConsole.MarkupLine($"[green]✓[/] Standby host set to [bold]{Markup.Escape(provider)}[/] (CLI: [aqua]{Markup.Escape(cli)}[/]).");
+    }
+
+    private static async Task<int> RunInteractiveWetRunAsync(
+        Session session,
+        string draftPath,
+        string? hostsFilePath,
+        string? wetRunStateRoot,
+        Func<string, bool>? toolExists,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
+    {
+        var (wetSteps, skippedCutover) = WetRunRunner.PartitionSteps(session.Plan);
+        AnsiConsole.MarkupLine($"\n[bold aqua]Wet Run Plan:[/] {wetSteps.Length} recovery step(s) will execute; " +
+            $"{skippedCutover.Length} public DNS/tunnel cutover step(s) will be [yellow]skipped[/].");
+        AnsiConsole.MarkupLine("[grey]Your local hosts file will be updated to point to the standby instance so you can test it safely.[/]");
+
+        if (!AnsiConsole.Confirm("Start the wet run now? (Provisions a real standby instance and restores data; production DNS will NOT change)", true))
+        {
+            AnsiConsole.MarkupLine($"[grey]Configuration saved to {Markup.Escape(draftPath)}. Run [aqua]drtui test --wet-run[/] anytime.[/]");
+            return 0;
+        }
+
+        var result = await WetRunRunner.ExecuteAsync(
+            session,
+            new WetRunOptions(
+                HostsFilePath: hostsFilePath,
+                StateRoot: wetRunStateRoot,
+                RunCommand: runCommand,
+                ToolExists: toolExists),
+            onStepCompleted: step =>
+            {
+                var badge = step.Success ? "[green]✓[/]" : "[red]✗[/]";
+                AnsiConsole.MarkupLine($"  {badge} {Markup.Escape(step.Name)} [grey]({Markup.Escape(step.Uses)})[/] — {Markup.Escape(step.Detail)}");
+            });
+
+        if (!result.Success)
+        {
+            AnsiConsole.MarkupLine($"\n[red bold]WET RUN FAILED:[/] {Markup.Escape(result.Error ?? "Unknown error")}");
+            if (result.Record is not null)
+            {
+                AnsiConsole.MarkupLine($"[yellow]Standby instance '{Markup.Escape(result.Record.InstanceName)}' ({Markup.Escape(result.Record.InstanceIp)}) was already provisioned.[/]");
+                if (AnsiConsole.Confirm("Tear down the partially provisioned standby instance now?", true))
+                {
+                    await RunInteractiveTeardownAsync(result.Record, wetRunStateRoot, runCommand);
+                }
+                else
+                {
+                    AnsiConsole.MarkupLine("[grey]Run [aqua]drtui test --teardown[/] later to remove the instance.[/]");
+                }
+            }
+            return 1;
+        }
+
+        var record = result.Record;
+        var hostsUpdate = result.HostsUpdate;
+
+        // If the manifest did not declare route hostnames, ask the user which hostname(s) to point to the standby instance
+        if (record is not null && record.Hostnames.Count == 0)
+        {
+            var entered = AnsiConsole.Ask<string>(
+                $"Enter comma-separated hostname(s) to map to [green]{Markup.Escape(record.InstanceIp)}[/] in your local hosts file:");
+            var hostnames = entered.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (hostnames.Length > 0)
+            {
+                (record, hostsUpdate) = WetRunRunner.ApplyHosts(record, hostnames, wetRunStateRoot);
+            }
+        }
+
+        if (record is not null)
+        {
+            RenderWetRunReadyPanel(record, hostsUpdate);
+
+            // Pause so the user can test the spun-up remote instance locally before deciding on teardown
+            AnsiConsole.Confirm("Have you finished testing the remote standby instance?", true);
+
+            if (AnsiConsole.Confirm("Tear down the standby instance and revert your local hosts file now?", true))
+            {
+                return await RunInteractiveTeardownAsync(record, wetRunStateRoot, runCommand);
+            }
+
+            AnsiConsole.MarkupLine(
+                $"[yellow]Standby instance '{Markup.Escape(record.InstanceName)}' ({Markup.Escape(record.InstanceIp)}) left running.[/]\n" +
+                "[grey]Run [aqua]drtui test --teardown[/] or [aqua]drtui teardown[/] anytime to destroy the instance and revert your hosts file.[/]");
+        }
+
+        return 0;
+    }
+
+    private static async Task<int> RunInteractiveTeardownAsync(
+        WetRunRecord record,
+        string? wetRunStateRoot,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
+    {
+        AnsiConsole.MarkupLine($"\n[bold aqua]Tearing down wet-run instance '{Markup.Escape(record.InstanceName)}' ({Markup.Escape(record.InstanceIp)})...[/]");
+        var teardown = await WetRunRunner.TeardownAsync(
+            record,
+            new WetRunTeardownOptions(StateRoot: wetRunStateRoot, RunCommand: runCommand));
+
+        foreach (var entry in teardown.Log)
+            AnsiConsole.MarkupLine($"  [grey]•[/] {Markup.Escape(entry)}");
+
+        if (teardown.Success)
+        {
+            AnsiConsole.WriteLine();
+            AnsiConsole.Write(new Panel(
+                $"[green bold]WET RUN TEARDOWN COMPLETE[/]\n" +
+                $"[grey]Instance destroyed:[/] {Markup.Escape(record.InstanceName)} ({Markup.Escape(record.InstanceId)})\n" +
+                $"[grey]Hosts file reverted:[/] {Markup.Escape(teardown.HostsRevert.Path)}")
+                .Border(BoxBorder.Rounded)
+                .BorderColor(Color.Green));
+            return 0;
+        }
+
+        AnsiConsole.MarkupLine($"[red]Teardown completed with errors:[/] {Markup.Escape(teardown.Error ?? "Unknown error")}");
+        return 1;
+    }
+
+    private static void RenderActiveWetRunPanel(WetRunRecord record)
+    {
+        var mappings = record.Hostnames.Count > 0
+            ? string.Join(", ", record.Hostnames.Select(h => $"{h} → {record.InstanceIp}"))
+            : "(no hosts entries)";
+        AnsiConsole.Write(new Panel(
+            $"[yellow bold]ACTIVE WET RUN DETECTED[/]\n" +
+            $"[grey]Plan:[/]     {Markup.Escape(record.PlanName)} ({Markup.Escape(record.PlanId)})\n" +
+            $"[grey]Instance:[/] {Markup.Escape(record.InstanceName)} ({Markup.Escape(record.Provider)}, id: {Markup.Escape(record.InstanceId)})\n" +
+            $"[grey]IP:[/]       {Markup.Escape(record.InstanceIp)}\n" +
+            $"[grey]Hosts:[/]    {Markup.Escape(mappings)}")
+            .Border(BoxBorder.Rounded)
+            .BorderColor(Color.Yellow));
+    }
+
+    private static void RenderWetRunReadyPanel(WetRunRecord record, HostsUpdateResult? hostsUpdate)
+    {
+        var lines = new List<string>
+        {
+            "[green bold]WET RUN READY FOR TESTING[/]",
+            $"[grey]Provider / Instance:[/] {Markup.Escape(record.Provider)} / {Markup.Escape(record.InstanceName)} (id: {Markup.Escape(record.InstanceId)})",
+            $"[grey]Standby IP:[/]          [bold white]{Markup.Escape(record.InstanceIp)}[/]",
+            $"[grey]Hosts file:[/]          {Markup.Escape(record.HostsFilePath)}"
+        };
+
+        if (hostsUpdate is { Applied: true })
+        {
+            lines.Add("[green]Local hosts file updated:[/]");
+            foreach (var host in hostsUpdate.Hostnames)
+                lines.Add($"  [aqua]{Markup.Escape(hostsUpdate.IpAddress)}[/]  [white]{Markup.Escape(host)}[/]");
+        }
+        else if (hostsUpdate is { Applied: false, Error: not null })
+        {
+            lines.Add($"[yellow]Hosts file could not be updated automatically:[/] {Markup.Escape(hostsUpdate.Error)}");
+            lines.Add("[grey]Add these lines manually to test locally:[/]");
+            foreach (var host in hostsUpdate.Hostnames)
+                lines.Add($"  [aqua]{Markup.Escape(hostsUpdate.IpAddress)}[/]  [white]{Markup.Escape(host)}[/]");
+        }
+
+        lines.Add("[grey]Production DNS was NOT modified. Test your recovered services now before confirming.[/]");
+
+        AnsiConsole.WriteLine();
+        AnsiConsole.Write(new Panel(string.Join("\n", lines))
+            .Border(BoxBorder.Rounded)
+            .BorderColor(Color.Aqua));
     }
 
     private static async Task ConfigureCloudflareStageAsync(

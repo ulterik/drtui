@@ -15,7 +15,8 @@ internal static class PilotLightCli
         DrEnvironment environment,
         Func<string, bool>? toolExists = null,
         Func<string, string?>? readEnvironment = null,
-        string? defaultPlanPath = null)
+        string? defaultPlanPath = null,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand = null)
     {
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
             return new CliResult(HelpText(), 0);
@@ -27,7 +28,9 @@ internal static class PilotLightCli
         {
             "init" => await RunInitAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "status" => RunStatus(rest, environment, toolExists, readEnvironment, defaultPlanPath),
-            "test" => await RunTestAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "test" => await RunTestAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath, runCommand),
+            "wet-run" => await RunWetRunAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath, runCommand),
+            "teardown" => await RunTeardownAsync(rest, defaultPlanPath, runCommand),
             "failover" => RunFailover(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "rollback" => RunRollback(rest, environment, defaultPlanPath),
             _ => new CliResult($"Unknown command '{args[0]}'. Run 'drtui --help' for usage.", 1)
@@ -42,7 +45,9 @@ internal static class PilotLightCli
           drtui drill [plan]                Same as above: guided stage-by-stage DR drill
           drtui init [plan] [options]       Configure pilot-light settings (interactive or flags)
           drtui status [plan] [options]     Check readiness of pilot-light config, tools, and auth
-          drtui test [plan] [options]       Interactive DR test, or non-interactive --dry-run
+          drtui test [plan] [options]       Interactive DR test, --dry-run, --wet-run, or --teardown
+          drtui wet-run [plan] [options]    Start backup instance, restore data, update local hosts file
+          drtui teardown [plan] [options]   Destroy active wet-run instance and revert local hosts file
           drtui failover [plan] [options]   Preview (--dry-run) or execute pilot-light failover
           drtui rollback [plan] [options]   Preview (--dry-run) or execute rollback steps
           drtui ui [plan-or-dir]            Open legacy interactive table dashboard
@@ -58,6 +63,10 @@ internal static class PilotLightCli
           --set <key=value>       Set any plan input (repeatable)
           --to <step-id>          Stop test/failover after the given step and its dependencies
           --dry-run               Validate and simulate without mutating infrastructure
+          --wet-run               Spin up standby instance, restore data, and map local hosts file
+          --teardown              Destroy an active wet-run instance and revert local hosts file
+          --host <hostname>       Hostname to map to the wet-run instance in local hosts file (repeatable)
+          --hosts-file <path>     Override local hosts file path (defaults to OS hosts file)
           --force                 Required for live failover/rollback in DR_ENV=REMOTE
           --json                  Emit machine-readable JSON output
           --verbose               Include extra diagnostic detail
@@ -76,10 +85,15 @@ internal static class PilotLightCli
         public string? Image { get; set; }
         public string? ToStep { get; set; }
         public string? DraftRoot { get; set; }
+        public string? HostsFile { get; set; }
+        public string? StateRoot { get; set; }
         public bool DryRun { get; set; }
+        public bool WetRun { get; set; }
+        public bool Teardown { get; set; }
         public bool Force { get; set; }
         public bool Json { get; set; }
         public bool Verbose { get; set; }
+        public List<string> Hosts { get; } = [];
         public Dictionary<string, string> Sets { get; } = new(StringComparer.Ordinal);
 
         public bool HasConfigFlags =>
@@ -110,7 +124,12 @@ internal static class PilotLightCli
                 case "--image": parsed.Image = NextValue(arg); break;
                 case "--to": parsed.ToStep = NextValue(arg); break;
                 case "--draft-root": parsed.DraftRoot = NextValue(arg); break;
+                case "--hosts-file": parsed.HostsFile = NextValue(arg); break;
+                case "--state-root": parsed.StateRoot = NextValue(arg); break;
+                case "--host": parsed.Hosts.Add(NextValue(arg)); break;
                 case "--dry-run": parsed.DryRun = true; break;
+                case "--wet-run": parsed.WetRun = true; break;
+                case "--teardown": parsed.Teardown = true; break;
                 case "--force": parsed.Force = true; break;
                 case "--json": parsed.Json = true; break;
                 case "--verbose": parsed.Verbose = true; break;
@@ -307,19 +326,31 @@ internal static class PilotLightCli
         var missingTools = tools.Where(check => check.Error is not null).ToArray();
         var missingAuth = auth.Where(check => check.Error is not null).ToArray();
         var ready = setupTasks.Count == 0 && compatibility.Length == 0;
+        var planId = (string?)session.Plan.Metadata["id"] ?? "";
+        var effectiveStateRoot = options.StateRoot ?? (options.DraftRoot is not null ? Path.Combine(options.DraftRoot, "wet-runs") : null);
+        var activeWetRun = !string.IsNullOrWhiteSpace(planId) ? WetRunState.Load(planId, effectiveStateRoot) : null;
 
         if (options.Json)
         {
             return new CliResult(JsonSerializer.Serialize(new
             {
                 environment = environment.State.ToString().ToUpperInvariant(),
-                plan = (string?)session.Plan.Metadata["id"],
+                plan = planId,
                 name = (string?)session.Plan.Metadata["name"],
                 version = (string?)session.Plan.Metadata["version"],
                 source = sourcePath,
                 draft = draftPath,
                 ready,
                 liveExecution = false,
+                activeWetRun = activeWetRun is null ? null : new
+                {
+                    instanceId = activeWetRun.InstanceId,
+                    instanceName = activeWetRun.InstanceName,
+                    provider = activeWetRun.Provider,
+                    ip = activeWetRun.InstanceIp,
+                    hostnames = activeWetRun.Hostnames,
+                    hostsApplied = activeWetRun.HostsApplied
+                },
                 missingSetup = setupTasks.Select(task => new
                 {
                     task.Kind,
@@ -335,12 +366,16 @@ internal static class PilotLightCli
 
         var lines = new List<string>
         {
-            $"Plan:      {(string?)session.Plan.Metadata["name"]} ({(string?)session.Plan.Metadata["id"]} v{(string?)session.Plan.Metadata["version"]})",
+            $"Plan:      {(string?)session.Plan.Metadata["name"]} ({planId} v{(string?)session.Plan.Metadata["version"]})",
             $"Env:       {environment.State.ToString().ToUpperInvariant()}" + (draftPath is not null ? $"  (draft: {draftPath})" : ""),
             $"Config:    {(configMissing.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", configMissing.Select(t => t.Label))})")}",
             $"Tools:     {(missingTools.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", missingTools.Select(t => t.Label[4..]))})")}",
             $"Auth:      {(missingAuth.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", missingAuth.Select(a => a.Label[12..]))})")}"
         };
+        if (activeWetRun is not null)
+        {
+            lines.Add($"Wet Run:   ACTIVE ({activeWetRun.InstanceName} @ {activeWetRun.InstanceIp}; run 'drtui teardown' to clean up)");
+        }
         if (recoveryInputs.Length > 0)
         {
             var setCount = recoveryInputs.Count(item => item.configured);
@@ -362,13 +397,20 @@ internal static class PilotLightCli
         DrEnvironment environment,
         Func<string, bool>? toolExists,
         Func<string, string?>? readEnvironment,
-        string? defaultPlanPath)
+        string? defaultPlanPath,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
     {
         var options = Parse(args);
+        if (options.Teardown)
+            return await ExecuteTeardownAsync(options, defaultPlanPath, runCommand);
+        if (options.WetRun)
+            return await ExecuteWetRunAsync(options, environment, toolExists, readEnvironment, defaultPlanPath, runCommand);
+
         if (!options.DryRun && !options.Json && !options.HasConfigFlags && options.ToStep is null &&
             AnsiConsole.Profile.Capabilities.Interactive)
         {
-            var exitCode = await GuidedDrTest.RunAsync(environment, options.PlanPath, options.DraftRoot, toolExists: toolExists);
+            var exitCode = await GuidedDrTest.RunAsync(environment, options.PlanPath, options.DraftRoot,
+                toolExists: toolExists, hostsFilePath: options.HostsFile, wetRunStateRoot: options.StateRoot, runCommand: runCommand);
             return new CliResult("", exitCode);
         }
 
@@ -433,6 +475,213 @@ internal static class PilotLightCli
             lines.Add("Note: " + note.Error);
         lines.Add($"PASS: {steps.Length} step(s) validated in dry-run (no infrastructure or DNS changed).");
         return new CliResult(string.Join(Environment.NewLine, lines), 0);
+    }
+
+    private static async Task<CliResult> RunWetRunAsync(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
+    {
+        var options = Parse(args);
+        if (options.Teardown)
+            return await ExecuteTeardownAsync(options, defaultPlanPath, runCommand);
+        return await ExecuteWetRunAsync(options, environment, toolExists, readEnvironment, defaultPlanPath, runCommand);
+    }
+
+    private static async Task<CliResult> RunTeardownAsync(
+        string[] args,
+        string? defaultPlanPath,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
+    {
+        var options = Parse(args);
+        return await ExecuteTeardownAsync(options, defaultPlanPath, runCommand);
+    }
+
+    private static async Task<CliResult> ExecuteWetRunAsync(
+        ParsedArgs options,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
+    {
+        var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        ApplyOptions(session, options);
+
+        if (options.DryRun)
+        {
+            var (wetStepIds, skippedCutover) = WetRunRunner.PartitionSteps(session.Plan, options.ToStep);
+            var checks = session.Check(toolExists, readEnvironment);
+            var missingAll = PlanSetupWizard.Tasks(session, checks, includeRecoveryInputs: true).ToArray();
+            var compatibility = checks.Where(c =>
+                c.Label.StartsWith("target compatibility ", StringComparison.Ordinal) && c.Error is not null).ToArray();
+            var ready = missingAll.Length == 0 && compatibility.Length == 0;
+
+            if (options.Json)
+            {
+                return new CliResult(JsonSerializer.Serialize(new
+                {
+                    mode = "wet-run-dry-run",
+                    environment = environment.State.ToString().ToUpperInvariant(),
+                    plan = (string?)session.Plan.Metadata["id"],
+                    ready,
+                    missing = missingAll.Select(t => t.Label),
+                    compatibility = compatibility.Select(c => c.Error),
+                    steps = wetStepIds,
+                    skippedCutoverSteps = skippedCutover,
+                    hostsFile = options.HostsFile ?? HostsFileManager.DefaultPath(),
+                    hosts = options.Hosts
+                }), ready ? 0 : 1);
+            }
+
+            if (!ready)
+            {
+                var reasons = missingAll.Select(t => t.Label).Concat(compatibility.Select(c => c.Error!));
+                return new CliResult("Wet run preview blocked: " + string.Join(", ", reasons), 1);
+            }
+
+            var previewLines = new List<string>
+            {
+                $"Wet run preview: {(string?)session.Plan.Metadata["id"]}",
+                $"  Steps to execute ({wetStepIds.Length}): {string.Join(" -> ", wetStepIds)}",
+                $"  Public cutover steps skipped ({skippedCutover.Length}): {string.Join(", ", skippedCutover)}",
+                $"  Local hosts file target: {options.HostsFile ?? HostsFileManager.DefaultPath()}"
+            };
+            return new CliResult(string.Join(Environment.NewLine, previewLines), 0);
+        }
+
+        var effectiveStateRoot = options.StateRoot ?? (options.DraftRoot is not null ? Path.Combine(options.DraftRoot, "wet-runs") : null);
+        var result = await WetRunRunner.ExecuteAsync(
+            session,
+            new WetRunOptions(
+                ToStep: options.ToStep,
+                Hostnames: options.Hosts,
+                HostsFilePath: options.HostsFile,
+                StateRoot: effectiveStateRoot,
+                RunCommand: runCommand,
+                ToolExists: toolExists,
+                ReadEnvironment: readEnvironment));
+
+        if (options.Json)
+        {
+            return new CliResult(JsonSerializer.Serialize(new
+            {
+                mode = "wet-run",
+                environment = environment.State.ToString().ToUpperInvariant(),
+                plan = (string?)session.Plan.Metadata["id"],
+                ok = result.Success,
+                error = result.Error,
+                instance = result.Record is null ? null : new
+                {
+                    id = result.Record.InstanceId,
+                    name = result.Record.InstanceName,
+                    provider = result.Record.Provider,
+                    ip = result.Record.InstanceIp,
+                    region = result.Record.Region,
+                    size = result.Record.Size,
+                    image = result.Record.Image
+                },
+                hostsUpdate = result.HostsUpdate is null ? null : new
+                {
+                    applied = result.HostsUpdate.Applied,
+                    path = result.HostsUpdate.Path,
+                    ip = result.HostsUpdate.IpAddress,
+                    hostnames = result.HostsUpdate.Hostnames,
+                    error = result.HostsUpdate.Error
+                },
+                steps = result.Steps.Select(s => new { s.Id, s.Name, s.Uses, s.Success, s.Detail }),
+                skippedCutoverSteps = result.SkippedCutoverSteps
+            }), result.Success ? 0 : 1);
+        }
+
+        var lines = new List<string> { $"Pilot-light wet run: {(string?)session.Plan.Metadata["id"]}" };
+        for (var i = 0; i < result.Steps.Count; i++)
+        {
+            var step = result.Steps[i];
+            var status = step.Success ? "OK" : "FAIL";
+            lines.Add($"  {i + 1}. [{status}] {step.Id} ({step.Uses}) — {step.Detail}");
+        }
+
+        if (!result.Success)
+        {
+            lines.Add($"FAIL: {result.Error}");
+            if (result.Record is not null)
+                lines.Add($"Standby instance '{result.Record.InstanceName}' ({result.Record.InstanceIp}) was provisioned. Run 'drtui teardown' to clean it up.");
+            return new CliResult(string.Join(Environment.NewLine, lines), 1);
+        }
+
+        if (result.Record is not null)
+        {
+            lines.Add($"Standby instance: {result.Record.InstanceName} ({result.Record.Provider}, ip: {result.Record.InstanceIp})");
+            if (result.HostsUpdate is { Applied: true })
+                lines.Add($"Local hosts file updated ({result.HostsUpdate.Path}): {string.Join(", ", result.HostsUpdate.Hostnames)} -> {result.HostsUpdate.IpAddress}");
+            else if (result.HostsUpdate is { Applied: false, Error: not null })
+                lines.Add($"Warning — hosts file not updated: {result.HostsUpdate.Error}");
+            lines.Add("Test your spun-up remote instance now (production DNS was NOT changed).");
+            lines.Add("When confirmed, run 'drtui teardown' (or 'drtui test --teardown') to destroy the instance and revert your hosts file.");
+        }
+
+        return new CliResult(string.Join(Environment.NewLine, lines), 0);
+    }
+
+    private static async Task<CliResult> ExecuteTeardownAsync(
+        ParsedArgs options,
+        string? defaultPlanPath,
+        Func<System.Diagnostics.ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand)
+    {
+        var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        var planId = (string?)session.Plan.Metadata["id"] ?? "";
+        var effectiveStateRoot = options.StateRoot ?? (options.DraftRoot is not null ? Path.Combine(options.DraftRoot, "wet-runs") : null);
+        var record = WetRunState.Load(planId, effectiveStateRoot);
+
+        if (record is null)
+        {
+            if (options.Json)
+            {
+                return new CliResult(JsonSerializer.Serialize(new
+                {
+                    mode = "teardown",
+                    plan = planId,
+                    ok = false,
+                    error = $"No active wet run found for plan '{planId}'."
+                }), 1);
+            }
+            return new CliResult($"No active wet run found for plan '{planId}'.", 1);
+        }
+
+        var teardown = await WetRunRunner.TeardownAsync(
+            record,
+            new WetRunTeardownOptions(StateRoot: effectiveStateRoot, RunCommand: runCommand));
+
+        if (options.Json)
+        {
+            return new CliResult(JsonSerializer.Serialize(new
+            {
+                mode = "teardown",
+                plan = planId,
+                ok = teardown.Success,
+                instanceId = record.InstanceId,
+                instanceName = record.InstanceName,
+                instanceDestroyed = teardown.InstanceDestroyed,
+                hostsReverted = teardown.HostsRevert.Reverted,
+                hostsHadEntries = teardown.HostsRevert.HadEntries,
+                hostsFile = teardown.HostsRevert.Path,
+                error = teardown.Error,
+                log = teardown.Log
+            }), teardown.Success ? 0 : 1);
+        }
+
+        var lines = new List<string> { $"Wet-run teardown: {planId} ({record.InstanceName})" };
+        foreach (var entry in teardown.Log)
+            lines.Add("  - " + entry);
+        lines.Add(teardown.Success
+            ? "PASS: Standby instance destroyed and local hosts file reverted."
+            : $"FAIL: {teardown.Error}");
+
+        return new CliResult(string.Join(Environment.NewLine, lines), teardown.Success ? 0 : 1);
     }
 
     private static CliResult RunFailover(
