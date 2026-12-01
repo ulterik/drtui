@@ -183,6 +183,19 @@ public class RecoveryPlanTests
         Assert.False(ManifestIsValid(inventory));
     }
 
+    [Fact]
+    public void BundledExamplesResolveFromAppBaseDirectoryWhenRelativePathIsAbsent()
+    {
+        var resolvedDir = PlanLoader.ResolvePath("examples");
+        Assert.True(Directory.Exists(resolvedDir));
+        Assert.NotEmpty(PlanLoader.Discover("examples"));
+
+        var resolvedPlan = PlanLoader.ResolvePath(PilotLightCli.DefaultPlanPath);
+        Assert.True(File.Exists(resolvedPlan));
+
+        Assert.Throws<FileNotFoundException>(() => PlanLoader.Discover("does-not-exist-anywhere"));
+    }
+
     private static bool ManifestIsValid(JsonObject inventory)
     {
         var schema = JsonSchema.FromText(File.ReadAllText(Path.Combine(Root, "schemas", "recovery-manifest.schema.json")));

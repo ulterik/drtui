@@ -4,6 +4,17 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>drtui</ToolCommandName>
+    <PackageId>drtui</PackageId>
+    <Version>0.1.0-alpha.1</Version>
+    <Authors>ulterik</Authors>
+    <Description>Pilot-light disaster recovery CLI and TUI for preparing, validating, and rehearsing recovery plans.</Description>
+    <PackageTags>disaster-recovery;dr;tui;cli;cloudflare;coolify;proxmox</PackageTags>
+    <PackageProjectUrl>https://github.com/ulterik/drtui</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ulterik/drtui</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
@@ -17,7 +28,9 @@
     <PackageReference Include="JsonSchema.Net" Version="7.3.2" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
     <Content Include="schemas/drp.schema.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="schemas/recovery-manifest.schema.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="examples/**/*.yaml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

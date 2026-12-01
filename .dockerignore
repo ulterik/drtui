@@ -1,0 +1,12 @@
+.git/
+.github/
+.vs/
+.vscode/
+artifacts/
+bin/
+nupkg/
+obj/
+tests/
+*.nupkg
+*.snupkg
+*.user

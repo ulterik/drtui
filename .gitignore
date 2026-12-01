@@ -1,4 +1,5 @@
 bin/
 obj/
+nupkg/
 tests/bin/
 tests/obj/

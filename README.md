@@ -4,6 +4,72 @@ drtui is a .NET 10 terminal interface for preparing disaster recovery plans.
 It opens plans, validates their YAML schema and step dependencies, and runs
 local readiness checks. It does **not** execute recovery steps yet.
 
+## Installation (Alpha)
+
+### .NET Tool CLI (NuGet.org)
+
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (or .NET 10 runtime for global tools).
+
+Install the latest alpha globally:
+
+```powershell
+dotnet tool install --global drtui --prerelease
+```
+
+Or pin a specific alpha version:
+
+```powershell
+dotnet tool install --global drtui --version 0.1.0-alpha.1
+```
+
+Update or uninstall later:
+
+```powershell
+dotnet tool update --global drtui --prerelease
+dotnet tool uninstall --global drtui
+```
+
+To install as a project-local tool instead of globally:
+
+```powershell
+dotnet new tool-manifest   # once per repository
+dotnet tool install drtui --prerelease
+dotnet drtui --help
+```
+
+To pack and test an alpha locally from this repository before publishing to NuGet.org:
+
+```powershell
+dotnet pack Drtui.csproj -c Release -o ./nupkg
+dotnet tool install --global --add-source ./nupkg drtui --prerelease
+```
+
+### Docker (GitHub Container Registry)
+
+Prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images are published to GitHub Container Registry:
+
+```powershell
+# Pull the latest alpha image (or a pinned tag such as 0.1.0-alpha.1)
+docker pull ghcr.io/ulterik/drtui:alpha
+
+# Run interactively
+docker run --rm -it ghcr.io/ulterik/drtui:alpha
+
+# Run a CLI command against a local plan directory
+docker run --rm -it -e CLOUDFLARE_API_TOKEN -v "${PWD}:/work" -w /work ghcr.io/ulterik/drtui:alpha status
+```
+
+### Publishing an Alpha Release
+
+The [Release workflow](.github/workflows/release.yml) runs the test suite, packs and pushes `drtui` to NuGet.org (using the `NUGET_API_KEY` repository secret), and builds and pushes `ghcr.io/ulterik/drtui` to GitHub Container Registry:
+
+```powershell
+git tag v0.1.0-alpha.1
+git push origin v0.1.0-alpha.1
+```
+
+You can also trigger the workflow manually via **Actions → Release → Run workflow** with an optional custom version.
+
 ## Getting started
 
 Install the .NET 10 SDK, then configure and test your pilot-light plan directly

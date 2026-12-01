@@ -20,9 +20,10 @@ internal static class PlanLoader
 
     public static string[] Discover(string root)
     {
-        if (File.Exists(root)) return [root];
-        if (!Directory.Exists(root)) throw new FileNotFoundException($"Plan path not found: {root}");
-        return Directory.GetDirectories(root)
+        var resolved = ResolvePath(root);
+        if (File.Exists(resolved)) return [resolved];
+        if (!Directory.Exists(resolved)) throw new FileNotFoundException($"Plan path not found: {root}");
+        return Directory.GetDirectories(resolved)
             .Select(folder => Path.Combine(folder, "plan.drp.yaml"))
             .Where(File.Exists)
             .Order(StringComparer.Ordinal)
@@ -31,11 +32,12 @@ internal static class PlanLoader
 
     public static Plan Load(string path)
     {
-        if (new FileInfo(path).Length > 4 * 1024 * 1024)
+        var resolved = ResolvePath(path);
+        if (new FileInfo(resolved).Length > 4 * 1024 * 1024)
             throw new InvalidDataException("Plan exceeds 4 MiB limit");
 
         var yaml = new DeserializerBuilder().WithAttemptingUnquotedStringTypeDeserialization().Build();
-        var value = yaml.Deserialize<object>(File.ReadAllText(path));
+        var value = yaml.Deserialize<object>(File.ReadAllText(resolved));
         var document = JsonSerializer.SerializeToNode(value) as JsonObject
             ?? throw new InvalidDataException("Plan must be a YAML object");
         var result = Schema.Evaluate(document, new EvaluationOptions { OutputFormat = OutputFormat.List });
@@ -44,6 +46,15 @@ internal static class PlanLoader
 
         ValidateDependencies(document["steps"]!.AsArray());
         return new Plan(document);
+    }
+
+    internal static string ResolvePath(string path)
+    {
+        if (File.Exists(path) || Directory.Exists(path) || Path.IsPathRooted(path))
+            return path;
+
+        var bundled = Path.Combine(AppContext.BaseDirectory, path);
+        return File.Exists(bundled) || Directory.Exists(bundled) ? bundled : path;
     }
 
     internal static string[] ValidateDependencies(JsonArray steps)
