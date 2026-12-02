@@ -218,6 +218,9 @@ internal sealed class Session(Plan plan)
             "number" when decoded.ValueKind != JsonValueKind.Number => "expected a number",
             "boolean" when decoded.ValueKind is not (JsonValueKind.True or JsonValueKind.False) => "expected a boolean",
             "array" or "domain-list" when decoded.ValueKind != JsonValueKind.Array => "expected an array",
+            "domain-list" when decoded.EnumerateArray().Any(item =>
+                item.ValueKind != JsonValueKind.String || HostsFileManager.ValidateDomainEntry(item.GetString()) is not null)
+                => "expected an array of valid hostnames or wildcard domains (e.g. app.example.com, *.example.com)",
             "object" or "network-map" when decoded.ValueKind != JsonValueKind.Object => "expected an object",
             "secret" => "secrets must be sourced through a keyvault",
             _ => null

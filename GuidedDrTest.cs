@@ -129,6 +129,20 @@ internal static class GuidedDrTest
             new("2.3", "DNS zone", zoneOk, zoneOk ? "Configured" : "Select zone via cf")
         };
 
+        var hasDomainsInput = session.Plan.Inputs["recovery_domains"] is not null;
+        if (hasDomainsInput)
+        {
+            var domainsCheck = checks.FirstOrDefault(c => c.Label == "input recovery_domains");
+            var domainsOk = domainsCheck?.Error is null;
+            var configuredDomains = domainsOk ? WetRunRunner.ConfiguredDomains(session) : [];
+            var domainDetail = !domainsOk
+                ? domainsCheck!.Error!
+                : configuredDomains.Count > 0
+                    ? $"{configuredDomains.Count} configured ({FormatDomainPreview(configuredDomains)})"
+                    : "None configured (optional; manifest/--host used)";
+            stage2Substeps.Add(new("2.4", "Recovery domains", domainsOk, domainDetail));
+        }
+
         var recoveryInputs = session.Plan.Inputs
             .Where(item => Session.InputPhase(item.Value) == "recovery")
             .Select(item => item.Key)
@@ -136,9 +150,10 @@ internal static class GuidedDrTest
             .ToArray();
         if (recoveryInputs.Length > 0)
         {
+            var snapshotStepId = hasDomainsInput ? "2.5" : "2.4";
             var configuredCount = recoveryInputs.Count(name => session.Inputs.ContainsKey(name));
             var snapshotDone = !includeSnapshots || configuredCount == recoveryInputs.Length;
-            stage2Substeps.Add(new("2.4", "Backup snapshot & manifest", snapshotDone,
+            stage2Substeps.Add(new(snapshotStepId, "Backup snapshot & manifest", snapshotDone,
                 configuredCount == recoveryInputs.Length
                     ? $"{configuredCount}/{recoveryInputs.Length} pinned"
                     : includeSnapshots
@@ -318,11 +333,23 @@ internal static class GuidedDrTest
             }
         }
 
+        var concreteDomains = WetRunRunner.ConfiguredHostnames(session);
+        var wildcardDomains = WetRunRunner.ConfiguredWildcardDomains(session);
+        var summaryLines = new List<string>
+        {
+            $"[green bold]DR TEST PASSED[/] — validated {totalSteps} step(s) across {phases.Count} phase(s) in dry-run."
+        };
+        if (concreteDomains.Count > 0)
+            summaryLines.Add($"[grey]Recovery domains (hosts file):[/] [white]{Markup.Escape(string.Join(", ", concreteDomains))}[/]");
+        if (wildcardDomains.Count > 0)
+            summaryLines.Add($"[grey]Wildcard domains:[/] [yellow]{Markup.Escape(string.Join(", ", wildcardDomains))}[/] [grey](OS hosts files do not support '*'; map concrete subdomains via manifest or --host during wet run)[/]");
+        if (concreteDomains.Count == 0 && wildcardDomains.Count == 0)
+            summaryLines.Add("[grey]Recovery domains:[/] none configured (manifest routes or --host will be used during wet run)");
+        summaryLines.Add($"[grey]Saved config:[/] {Markup.Escape(draftPath)}");
+        summaryLines.Add("[grey]Next:[/] [aqua]drtui status[/] | [aqua]drtui test --dry-run[/] | [aqua]drtui test --wet-run[/]");
+
         AnsiConsole.WriteLine();
-        AnsiConsole.Write(new Panel(
-            $"[green bold]DR TEST PASSED[/] — validated {totalSteps} step(s) across {phases.Count} phase(s) in dry-run.\n" +
-            $"[grey]Saved config:[/] {Markup.Escape(draftPath)}\n" +
-            $"[grey]Next:[/] [aqua]drtui status[/] | [aqua]drtui test --dry-run[/] | [aqua]drtui test --wet-run[/]")
+        AnsiConsole.Write(new Panel(string.Join("\n", summaryLines))
             .Border(BoxBorder.Rounded)
             .BorderColor(Color.Green));
 
@@ -496,12 +523,18 @@ internal static class GuidedDrTest
 
         var record = result.Record;
         var hostsUpdate = result.HostsUpdate;
+        var wildcards = result.WildcardDomains ?? [];
 
-        // If the manifest did not declare route hostnames, ask the user which hostname(s) to point to the standby instance
+        // If no concrete hostnames were mapped (or only wildcard domains were saved), ask for concrete hostname(s)
         if (record is not null && record.Hostnames.Count == 0)
         {
+            if (wildcards.Count > 0)
+            {
+                AnsiConsole.MarkupLine(
+                    $"[yellow]Note:[/] Wildcard domain(s) ([white]{Markup.Escape(string.Join(", ", wildcards))}[/]) cannot be written directly to the OS hosts file.");
+            }
             var entered = AnsiConsole.Ask<string>(
-                $"Enter comma-separated hostname(s) to map to [green]{Markup.Escape(record.InstanceIp)}[/] in your local hosts file:");
+                $"Enter comma-separated concrete hostname(s) to map to [green]{Markup.Escape(record.InstanceIp)}[/] in your local hosts file:");
             var hostnames = entered.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             if (hostnames.Length > 0)
             {
@@ -511,7 +544,7 @@ internal static class GuidedDrTest
 
         if (record is not null)
         {
-            RenderWetRunReadyPanel(record, hostsUpdate);
+            RenderWetRunReadyPanel(record, hostsUpdate, wildcards);
 
             // Pause so the user can test the spun-up remote instance locally before deciding on teardown
             AnsiConsole.Confirm("Have you finished testing the remote standby instance?", true);
@@ -573,7 +606,10 @@ internal static class GuidedDrTest
             .BorderColor(Color.Yellow));
     }
 
-    private static void RenderWetRunReadyPanel(WetRunRecord record, HostsUpdateResult? hostsUpdate)
+    private static void RenderWetRunReadyPanel(
+        WetRunRecord record,
+        HostsUpdateResult? hostsUpdate,
+        IReadOnlyList<string>? wildcardDomains = null)
     {
         var lines = new List<string>
         {
@@ -595,6 +631,12 @@ internal static class GuidedDrTest
             lines.Add("[grey]Add these lines manually to test locally:[/]");
             foreach (var host in hostsUpdate.Hostnames)
                 lines.Add($"  [aqua]{Markup.Escape(hostsUpdate.IpAddress)}[/]  [white]{Markup.Escape(host)}[/]");
+        }
+
+        if (wildcardDomains is { Count: > 0 })
+        {
+            lines.Add($"[yellow]Wildcard domains (not written to hosts file):[/] {Markup.Escape(string.Join(", ", wildcardDomains))}");
+            lines.Add("[grey]OS hosts files do not support '*'. Add concrete subdomains via the recovery manifest or --host.[/]");
         }
 
         lines.Add("[grey]Production DNS was NOT modified. Test your recovered services now before confirming.[/]");
@@ -661,6 +703,35 @@ internal static class GuidedDrTest
             }
         }
 
+        checks = session.Check(checkTool);
+        setup = PlanSetup.From(session, checks);
+
+        var domainsField = setup.Inputs.FirstOrDefault(f => f.Label == "recovery_domains");
+        var snapshotStepId = domainsField is not null ? "2.5" : "2.4";
+        if (domainsField is not null)
+        {
+            var configuredDomains = domainsField.Error is null ? WetRunRunner.ConfiguredDomains(session) : [];
+            if (configuredDomains.Count > 0)
+            {
+                if (!AnsiConsole.Confirm($"[aqua]2.4[/] Keep recovery domains ([green]{Markup.Escape(FormatDomainPreview(configuredDomains))}[/])?", true))
+                {
+                    await PlanSetupWizard.ConfigureCloudflareFieldAsync(session, domainsField, environment, accounts, checkTool, login);
+                }
+                else
+                {
+                    AnsiConsole.MarkupLine("[green]✓[/] [aqua]2.4[/] Recovery domains ready.");
+                }
+            }
+            else if (AnsiConsole.Confirm("[aqua]2.4[/] Discover recovery domains from Cloudflare DNS now?", false))
+            {
+                await PlanSetupWizard.ConfigureCloudflareFieldAsync(session, domainsField, environment, accounts, checkTool, login);
+            }
+            else
+            {
+                AnsiConsole.MarkupLine("[grey]  2.4 Recovery domains skipped (manifest routes or --host will be used during wet runs).[/]");
+            }
+        }
+
         if (includeSnapshots)
         {
             checks = session.Check(checkTool);
@@ -669,14 +740,14 @@ internal static class GuidedDrTest
             {
                 var field = setup.Inputs.FirstOrDefault(f => f.Label == name);
                 if (field is null) continue;
-                if (field.Error is null && AnsiConsole.Confirm($"[aqua]2.4[/] Keep {name} ({Markup.Escape(field.DisplayValue)})?", true))
+                if (field.Error is null && AnsiConsole.Confirm($"[aqua]{snapshotStepId}[/] Keep {name} ({Markup.Escape(field.DisplayValue)})?", true))
                     continue;
                 await PlanSetupWizard.ConfigureCloudflareFieldAsync(session, field, environment, accounts, checkTool, login);
             }
         }
         else
         {
-            AnsiConsole.MarkupLine("[grey]  2.4 Snapshot URIs & SHA-256 hashes skipped for dry-run (resolved at failover time).[/]");
+            AnsiConsole.MarkupLine($"[grey]  {snapshotStepId} Snapshot URIs & SHA-256 hashes skipped for dry-run (resolved at failover time).[/]");
         }
     }
 
@@ -745,6 +816,11 @@ internal static class GuidedDrTest
         }
         AnsiConsole.MarkupLine($"[green]✓[/] {title} set to [bold]{Markup.Escape(ReadInput(session, inputName))}[/].");
     }
+
+    private static string FormatDomainPreview(IReadOnlyList<string> domains) =>
+        domains.Count <= 3
+            ? string.Join(", ", domains)
+            : $"{string.Join(", ", domains.Take(3))}, +{domains.Count - 3} more";
 
     private static string ReadInput(Session session, string name)
     {

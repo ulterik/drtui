@@ -863,6 +863,63 @@ public class InteractiveStartupTests
         Assert.Contains("Value:", output);
     }
 
+    [Fact]
+    public async Task RecoveryDomainPickerSavesOnlySelectedNamesAndRetainsPreviouslySavedNames()
+    {
+        var session = new Session(new Plan(JsonNode.Parse("""
+            {"inputs":{
+                "cloudflare_account_id":{"type":"string"},
+                "cloudflare_zone_id":{"type":"string"},
+                "recovery_domains":{"type":"domain-list","required":false}},
+             "providers":{},"steps":[]}
+            """)!.AsObject()));
+        var accountId = new string('a', 32);
+        var zoneId = new string('b', 32);
+        session.Inputs["cloudflare_account_id"] = JsonSerializer.Serialize(accountId);
+        session.Inputs["cloudflare_zone_id"] = JsonSerializer.Serialize(zoneId);
+        session.Inputs["recovery_domains"] = """["legacy.example.com"]""";
+        var field = PlanSetup.From(session, session.Check(_ => true)).Inputs.Single(item => item.Label == "recovery_domains");
+        var accounts = new CloudflareAccounts((arguments, _) => Task.FromResult(new SetupCommandResult(0,
+            arguments[0] switch
+            {
+                "auth" => """{"authenticated":true,"tokenValid":true,"accounts":[]}""",
+                "zones" => JsonSerializer.Serialize(new[]
+                {
+                    new { id = zoneId, name = "example.com", account = new { id = accountId } }
+                }),
+                "dns" => JsonSerializer.Serialize(new[]
+                {
+                    new { id = "1".PadLeft(32, '0'), name = "app.example.com", type = "A" },
+                    new { id = "2".PadLeft(32, '0'), name = "unused.example.com", type = "CNAME" }
+                }),
+                _ => throw new InvalidOperationException("Unexpected CLI command.")
+            })));
+        var output = await RunCloudflarePromptAsync([ConsoleKey.Enter, ConsoleKey.Spacebar, ConsoleKey.Enter],
+            () => PlanSetupWizard.ConfigureCloudflareFieldAsync(session, field, DrEnvironment.FromValue(null), accounts, _ => true));
+        Assert.Equal(new[] { "app.example.com", "legacy.example.com" }, WetRunRunner.ConfiguredHostnames(session));
+        var yaml = PlanStorage.Export(session);
+        Assert.Contains("app.example.com", yaml);
+        Assert.Contains("legacy.example.com", yaml);
+        Assert.DoesNotContain("unused.example.com", yaml);
+        Assert.Contains("Selected 2 recovery domain(s)", output);
+    }
+
+    [Fact]
+    public async Task RecoveryDomainDiscoveryFailureLeavesTheSavedListUnchanged()
+    {
+        var session = new Session(new Plan(JsonNode.Parse("""
+            {"inputs":{"recovery_domains":{"type":"domain-list"}},"providers":{},"steps":[]}
+            """)!.AsObject()));
+        session.Inputs["recovery_domains"] = """["app.example.com"]""";
+        var field = Assert.Single(PlanSetup.From(session, session.Check(_ => true)).Inputs);
+        var output = await RunCloudflarePromptAsync(
+            [ConsoleKey.Enter, ConsoleKey.DownArrow, ConsoleKey.DownArrow, ConsoleKey.DownArrow, ConsoleKey.Enter],
+            () => PlanSetupWizard.ConfigureCloudflareFieldAsync(session, field, DrEnvironment.FromValue(null), toolExists: _ => false));
+        Assert.Equal("""["app.example.com"]""", session.Inputs["recovery_domains"]);
+        Assert.Contains("domain discovery failed", output);
+        Assert.Contains("No domain value was changed", output);
+    }
+
     private static async Task<string> RunCloudflarePromptAsync(IEnumerable<ConsoleKey> keys, Func<Task> action)
     {
         using var writer = new StringWriter();

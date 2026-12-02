@@ -79,6 +79,12 @@ public class GuidedDrTestTests
                 {
                     new { id = zoneId, name = "acme.example", account = new { id = accountId } }
                 })));
+            if (arguments is ["dns", "records", "list", ..])
+                return Task.FromResult(new SetupCommandResult(0, JsonSerializer.Serialize(new[]
+                {
+                    new { id = "1".PadLeft(32, '0'), name = "*.acme.example", type = "A" },
+                    new { id = "2".PadLeft(32, '0'), name = "app.acme.example", type = "CNAME" }
+                })));
             throw new InvalidOperationException("Unexpected cf command: " + string.Join(' ', arguments));
         });
 
@@ -87,6 +93,7 @@ public class GuidedDrTestTests
         // 1.3 Hosting provider: Enter (Hetzner Cloud)
         // 2.2 Cloudflare account: Enter (Acme Prod)
         // 2.3 DNS zone: Enter (acme.example)
+        // 2.4 Discover recovery domains now? Y, Enter -> Discover with cf (Enter) -> Select *.acme.example (Space), Down, Select app.acme.example (Space), Enter
         // 3.x Accept recommended standby host defaults: Enter (Yes)
         // 4.x Run pilot-light dry-run drill now: Enter (Yes)
         var keys = new[]
@@ -95,6 +102,7 @@ public class GuidedDrTestTests
             ConsoleKey.Enter,
             ConsoleKey.Enter,
             ConsoleKey.Enter,
+            ConsoleKey.Y, ConsoleKey.Enter, ConsoleKey.Enter, ConsoleKey.Spacebar, ConsoleKey.DownArrow, ConsoleKey.Spacebar, ConsoleKey.Enter,
             ConsoleKey.Enter,
             ConsoleKey.Enter
         };
@@ -135,8 +143,10 @@ public class GuidedDrTestTests
             Assert.Contains("Phase 1: Secrets & Auth", output);
             Assert.Contains("Phase 4: Apps & Traffic Cutover", output);
             Assert.Contains("DR TEST PASSED", output);
+            Assert.Contains("app.acme.example", output);
+            Assert.Contains("*.acme.example", output);
 
-            // Confirm draft was saved with Hetzner defaults + Cloudflare IDs
+            // Confirm draft was saved with Hetzner defaults + Cloudflare IDs + recovery domains
             var savedDraft = Path.Combine(draftRoot, "coolify-s3-cloudflare", "plan.drp.yaml");
             Assert.True(File.Exists(savedDraft));
             var loaded = new Session(PlanLoader.Load(savedDraft));
@@ -146,6 +156,7 @@ public class GuidedDrTestTests
             Assert.Equal(JsonSerializer.Serialize("debian-12"), loaded.Inputs["target_image"]);
             Assert.Equal(JsonSerializer.Serialize(accountId), loaded.Inputs["cloudflare_account_id"]);
             Assert.Equal(JsonSerializer.Serialize(zoneId), loaded.Inputs["cloudflare_zone_id"]);
+            Assert.Equal(new[] { "*.acme.example", "app.acme.example" }, WetRunRunner.ConfiguredDomains(loaded));
         }
         finally
         {

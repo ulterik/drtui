@@ -116,6 +116,92 @@ internal sealed class CloudflareAccounts(
         return discovered.OrderBy(bucket => bucket.Name, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    internal async Task<IReadOnlyList<string>> DiscoverDomainsAsync(string accountId, string zoneId,
+        CancellationToken cancellationToken = default)
+    {
+        if (Session.ValidateCloudflareAccountId(zoneId) is not null)
+            throw new InvalidDataException("Select a valid Cloudflare zone before discovering recovery domains.");
+        var zone = (await DiscoverZonesAsync(accountId, cancellationToken))
+            .FirstOrDefault(item => string.Equals(item.Id, zoneId, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidDataException("The selected zone is not accessible in the recovery Cloudflare account.");
+        return await DiscoverDomainsForZoneAsync(accountId, zone, cancellationToken);
+    }
+
+    internal async Task<IReadOnlyList<string>> DiscoverAccountDomainsAsync(string accountId,
+        CancellationToken cancellationToken = default)
+    {
+        var zones = await DiscoverZonesAsync(accountId, cancellationToken);
+        if (zones.Count == 0) return [];
+
+        using var gate = new SemaphoreSlim(4);
+        var tasks = zones.Select(async zone =>
+        {
+            await gate.WaitAsync(cancellationToken);
+            try { return await DiscoverDomainsForZoneAsync(accountId, zone, cancellationToken); }
+            finally { gate.Release(); }
+        });
+
+        var perZone = await Task.WhenAll(tasks);
+        var all = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var list in perZone)
+            foreach (var domain in list)
+                all.Add(domain);
+        return all.ToArray();
+    }
+
+    private async Task<IReadOnlyList<string>> DiscoverDomainsForZoneAsync(string accountId, CloudflareZone zone,
+        CancellationToken cancellationToken)
+    {
+        var zoneName = zone.Name.TrimEnd('.').ToLowerInvariant();
+        if (HostsFileManager.ValidateHostname(zoneName) is not null)
+            throw new InvalidDataException("cf returned an invalid zone hostname.");
+
+        const int pageSize = 50;
+        var seenRecords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var domains = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var page = 1; ; page++)
+        {
+            var result = await RunWithAccountAsync(
+                ["dns", "records", "list", "--zone", zone.Id, "--page",
+                    page.ToString(CultureInfo.InvariantCulture), "--per-page", pageSize.ToString(CultureInfo.InvariantCulture)],
+                cancellationToken, accountId);
+            if (result.ExitCode != 0)
+                throw new InvalidDataException("cf domain discovery failed. Check CLI authentication, network access, and DNS-read permissions.");
+            try
+            {
+                using var document = JsonDocument.Parse(result.Output);
+                var records = document.RootElement;
+                if (records.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException("cf did not return a DNS record list.");
+                var previousCount = seenRecords.Count;
+                foreach (var record in records.EnumerateArray())
+                {
+                    var (id, name) = ReadResource(record, "DNS record");
+                    if (!record.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
+                        throw new InvalidDataException("cf returned a DNS record without its type.");
+                    seenRecords.Add(id);
+                    if (type.GetString() is not ("A" or "AAAA" or "CNAME")) continue;
+                    var hostname = name.TrimEnd('.').ToLowerInvariant();
+                    var domainToCheck = HostsFileManager.IsWildcardDomain(hostname) ? hostname[2..] : hostname;
+                    if (!(domainToCheck == zoneName || domainToCheck.EndsWith("." + zoneName, StringComparison.Ordinal)))
+                        throw new InvalidDataException("cf returned an invalid DNS hostname or a hostname outside the selected zone.");
+                    if (IsUnderscoreServiceRecord(domainToCheck)) continue;
+                    if (HostsFileManager.ValidateDomainEntry(hostname) is not null)
+                        throw new InvalidDataException("cf returned an invalid DNS hostname or a hostname outside the selected zone.");
+                    domains.Add(hostname);
+                }
+                if (records.GetArrayLength() < pageSize) break;
+                if (seenRecords.Count == previousCount)
+                    throw new InvalidDataException("cf DNS pagination did not advance. No partial domain list will be used.");
+            }
+            catch (JsonException)
+            {
+                throw new InvalidDataException("cf returned invalid JSON during domain discovery.");
+            }
+        }
+        return domains.ToArray();
+    }
+
     internal async Task<CloudflareR2Bucket> CreateR2BucketAsync(string accountId, string bucketName,
         CancellationToken cancellationToken = default)
     {
@@ -142,6 +228,21 @@ internal sealed class CloudflareAccounts(
 
     private static bool IsAsciiAlphaNumeric(char character) =>
         character is >= 'a' and <= 'z' or >= '0' and <= '9';
+
+    private static bool IsUnderscoreServiceRecord(string domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain) || domain.Length > 253) return false;
+        var labels = domain.Split('.');
+        var hasUnderscoreLabel = false;
+        foreach (var label in labels)
+        {
+            if (label.Length is 0 or > 63) return false;
+            if (label[0] == '_') hasUnderscoreLabel = true;
+            foreach (var ch in label)
+                if (!IsAsciiAlphaNumeric(ch) && ch is not ('-' or '_')) return false;
+        }
+        return hasUnderscoreLabel;
+    }
 
     internal async Task<IReadOnlyList<CloudflareR2Object>> DiscoverR2ObjectsAsync(string accountId, string bucketName,
         CancellationToken cancellationToken = default)

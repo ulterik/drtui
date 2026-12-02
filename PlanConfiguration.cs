@@ -80,7 +80,11 @@ internal static class PlanConfiguration
             {
                 var field = rows[selected].Field!;
                 if (PlanSetupWizard.IsCloudflareSelectionField(field))
+                {
                     await PlanSetupWizard.ConfigureCloudflareFieldAsync(session, field, environment);
+                    if (field.Label == "recovery_domains")
+                        AnsiConsole.WriteLine($"Saved recovery domains in {PlanStorage.SaveDraft(session)}");
+                }
                 else Edit(field, environment);
                 checks = field.Label.EndsWith(" / AWS profile", StringComparison.Ordinal)
                     ? await RecheckAsync(session, environment) : session.CheckWithCachedProfiles(checks);

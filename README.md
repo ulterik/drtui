@@ -277,6 +277,31 @@ configuration, unavailable CLI, inaccessible zones, and discovery failures
 offer manual entry, retry, or skip without replacing the current value.
 Zone discovery is read-only and does not verify permission to change DNS.
 
+Choose **Recovery domains** in the setup menu, in Stage 2 of `drtui drill`, or
+edit `recovery_domains` in the settings editor to discover hostnames using your
+existing `cf` login. Setup can scan **all zones in `cloudflare_account_id`** (default)
+or **only the selected `cloudflare_zone_id`** via paginated `cf dns records list --zone <zone-id>`
+queries. Select the A, AAAA, and CNAME hostnames—including wildcard domains
+such as `*.example.com`—you want to track for recovery; other record types are
+excluded. Previously saved names remain available and selected, even if DNS no
+longer lists them. Discovery errors leave the current list unchanged and offer
+retry, manual JSON-list entry, or skip.
+
+Selections are saved as the optional `recovery_domains.default` list in the
+local plan draft and included when you publish that plan, and are shown in
+`drtui status`, `drtui drill`, `drtui test --dry-run`, `drtui wet-run --dry-run`,
+and `drtui failover --dry-run`. Wet runs merge concrete hostnames with the
+recovery manifest's `routes[].hostname` and repeatable `--host` arguments,
+deduplicate them, and map them to the standby IP in the local hosts file.
+Because OS hosts files do not support `*` wildcards, saved wildcard domains are
+preserved and reported separately—map concrete subdomains via the recovery
+manifest or `--host` when testing locally. Setup and dry-run previews never edit
+the hosts file or public DNS. This list does not add workloads or routes to the
+recovery manifest, nor prove that the standby host serves these names; maintain
+the manifest and ingress configuration separately. Administrator/root access is
+needed to edit the system hosts file; teardown removes only the plan's managed
+hosts block.
+
 For the bootstrap `CLOUDFLARE_API_TOKEN`, setup accepts masked input for the
 current process only. It never writes the token to disk or GitHub. `cf` browser
 login does not satisfy this separate bootstrap requirement: the plan's Secrets

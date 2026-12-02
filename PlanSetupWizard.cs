@@ -53,6 +53,7 @@ internal static class PlanSetupWizard
         "r2_endpoint" => "Select an existing or new R2 bucket; endpoint is derived from the account.",
         "coolify_state_uri" or "recovery_manifest_uri" =>
             "Select the backup object in R2 (checksum verified against trusted inventory).",
+        "recovery_domains" => "Discover DNS hostnames with cf and select the local wet-run mappings.",
         _ => field.Description ?? "Configure this setting."
     };
 
@@ -110,7 +111,7 @@ internal static class PlanSetupWizard
     }
 
     internal static bool IsCloudflareSelectionField(SetupField field) =>
-        field.Label is "cloudflare_account_id" or "cloudflare_zone_id" ||
+        field.Label is "cloudflare_account_id" or "cloudflare_zone_id" or "recovery_domains" ||
         field.Label.EndsWith(" / Cloudflare account ID", StringComparison.Ordinal) ||
         field.Label is "r2_endpoint" or "coolify_state_uri" or "recovery_manifest_uri";
 
@@ -121,6 +122,11 @@ internal static class PlanSetupWizard
         accounts ??= new CloudflareAccounts();
         toolExists ??= Session.ToolExists;
         login ??= LoginAsync;
+        if (field.Label == "recovery_domains")
+        {
+            await ConfigureRecoveryDomainsAsync(session, field, environment, accounts, toolExists, login);
+            return;
+        }
         if (field.Label is "r2_endpoint" or "coolify_state_uri" or "recovery_manifest_uri")
         {
             await ConfigureR2FieldAsync(session, field, environment, accounts, toolExists, login,
@@ -204,6 +210,88 @@ internal static class PlanSetupWizard
             AnsiConsole.MarkupLine($"[green]Selected Cloudflare {resource}.[/]");
             return;
         }
+    }
+
+    private static async Task ConfigureRecoveryDomainsAsync(Session session, SetupField field, DrEnvironment environment,
+        CloudflareAccounts accounts, Func<string, bool> toolExists, Func<string, Task> login)
+    {
+        const string discoverAll = "Discover DNS hostnames across all zones in account (cf)";
+        const string discoverZone = "Discover DNS hostnames in selected zone only (cf)";
+        const string manual = "Enter hostname JSON list manually";
+        const string skip = "Keep current value / skip for now";
+        AnsiConsole.WriteLine("Select recovery domains from A, AAAA, and CNAME records in your Cloudflare account (including wildcard domains like *.example.com).");
+        AnsiConsole.WriteLine("Concrete hostnames map directly to the local hosts file during wet runs; wildcard domains require concrete subdomains (from the recovery manifest or --host) because OS hosts files do not support '*'.");
+        while (true)
+        {
+            var action = AnsiConsole.Prompt(new SelectionPrompt<string>()
+                .Title("Recovery domains").AddChoices(discoverAll, discoverZone, manual, skip));
+            if (action == skip) return;
+            if (action == manual)
+            {
+                PlanConfiguration.Edit(field, environment, entered => ValidateField(session, field, entered));
+                return;
+            }
+            try
+            {
+                if (!toolExists("cf"))
+                    throw new InvalidDataException("cf is not installed or not on PATH.");
+                var accountId = ReadCloudflareInput(session, "cloudflare_account_id");
+                var singleZone = action == discoverZone;
+                var zoneId = singleZone ? ReadCloudflareInput(session, "cloudflare_zone_id") : null;
+                var identity = await accounts.DiscoverAsync();
+                if (!identity.Authenticated)
+                {
+                    if (!AnsiConsole.Confirm("Start cf's browser login? Credentials stay outside the plan.", true))
+                        throw new InvalidDataException("Cloudflare login was skipped.");
+                    await login("cf");
+                    identity = await accounts.DiscoverAsync();
+                    if (!identity.Authenticated)
+                        throw new InvalidDataException("cf still does not report valid credentials after login.");
+                }
+                AnsiConsole.MarkupLine(singleZone
+                    ? $"[grey]Discovering DNS records in zone {Markup.Escape(zoneId!)}...[/]"
+                    : $"[grey]Discovering DNS records across all zones in account {Markup.Escape(accountId)}...[/]");
+                var discovered = singleZone
+                    ? await accounts.DiscoverDomainsAsync(accountId, zoneId!)
+                    : await accounts.DiscoverAccountDomainsAsync(accountId);
+                if (discovered.Count == 0)
+                    throw new InvalidDataException(singleZone
+                        ? "cf returned no eligible DNS hostnames in the selected zone."
+                        : "cf returned no eligible DNS hostnames in your Cloudflare account.");
+                var current = WetRunRunner.ConfiguredDomains(session);
+                var choices = discovered.Concat(current).Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                var prompt = new MultiSelectionPrompt<string>().Title($"Select domains for local wet-run testing ({choices.Length} found)")
+                    .NotRequired().PageSize(15).UseConverter(Markup.Escape).AddChoices(choices);
+                foreach (var hostname in current) prompt.Select(hostname);
+                var selected = AnsiConsole.Prompt(prompt);
+                field.Save(JsonSerializer.Serialize(selected));
+                AnsiConsole.MarkupLine($"[green]Selected {selected.Count} recovery domain(s).[/]");
+                var wildcards = selected.Where(HostsFileManager.IsWildcardDomain).ToArray();
+                if (wildcards.Length > 0)
+                {
+                    AnsiConsole.MarkupLine(
+                        $"[yellow]Note:[/] Wildcard domain(s) ({Markup.Escape(string.Join(", ", wildcards))}) are saved in the plan, " +
+                        "but OS hosts files cannot resolve '*' directly — map concrete subdomains via the recovery manifest or --host during wet runs.");
+                }
+                return;
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or Win32Exception or OperationCanceledException)
+            {
+                AnsiConsole.MarkupLine($"[red]Cloudflare domain discovery failed:[/] {Markup.Escape(error.Message)}");
+                AnsiConsole.WriteLine("No domain value was changed. Retry discovery, enter the list manually, or skip.");
+            }
+        }
+    }
+
+    private static string ReadCloudflareInput(Session session, string name)
+    {
+        if (!session.Inputs.TryGetValue(name, out var raw) || Session.ValidateInput("string", true, raw) is not null)
+            throw new InvalidDataException($"Configure {name} before discovering recovery domains.");
+        var value = JsonSerializer.Deserialize<string>(raw)!;
+        if (Session.ValidateCloudflareAccountId(value) is not null)
+            throw new InvalidDataException($"Configure a valid {name} before discovering recovery domains.");
+        return value;
     }
 
     private static async Task ConfigureR2FieldAsync(Session session, SetupField field, DrEnvironment environment,
@@ -397,9 +485,12 @@ internal static class PlanSetupWizard
             ShowStatus(session, checks, tasks);
 
             var action = firstPass && tasks.Count > 0 ? "Configure missing requirements" :
-                AnsiConsole.Prompt(new SelectionPrompt<string>().Title("Next action").AddChoices(
+                AnsiConsole.Prompt(new SelectionPrompt<string>().Title("Next action").AddChoices(new[]
+                {
                     tasks.Count > 0 ? "Configure missing requirements" : "Review setup status",
-                    "Hosting target", "CLI auth & secrets",
+                    "Hosting target", "CLI auth & secrets"
+                }).AddChoices(session.Plan.Inputs["recovery_domains"] is not null ? ["Recovery domains"] : Array.Empty<string>())
+                .AddChoices(
                     "Save & publish to GitHub", "Recheck", "Done"));
             firstPass = false;
             if (action == "Done") return session;
@@ -466,6 +557,12 @@ internal static class PlanSetupWizard
                 }
                 else if (action == "CLI auth & secrets")
                     await AuthenticationAsync(session);
+                else if (action == "Recovery domains")
+                {
+                    var field = PlanSetup.From(session, checks).Inputs.Single(input => input.Label == "recovery_domains");
+                    await ConfigureCloudflareFieldAsync(session, field, environment);
+                    Save(session);
+                }
                 else if (action == "Save & publish to GitHub")
                     await PublishAsync(session);
             }

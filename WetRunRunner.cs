@@ -31,7 +31,8 @@ internal sealed record WetRunExecutionResult(
     IReadOnlyList<WetRunStepResult> Steps,
     IReadOnlyList<string> SkippedCutoverSteps,
     IReadOnlyList<string> DiscoveredHostnames,
-    string? Error = null);
+    string? Error = null,
+    IReadOnlyList<string>? WildcardDomains = null);
 
 internal sealed record WetRunTeardownOptions(
     string? StateRoot = null,
@@ -247,8 +248,9 @@ internal static class WetRunRunner
             executedIds.Add(stepId);
         }
 
-        // Merge explicit --host arguments with any route hostnames discovered from the recovery manifest
-        var finalHostnames = MergeHostnames(options.Hostnames, discoveredHostnames);
+        // Merge saved concrete hostnames and explicit --host arguments with routes discovered from the recovery manifest.
+        var wildcardDomains = ConfiguredWildcardDomains(session);
+        var finalHostnames = MergeHostnames(ConfiguredHostnames(session, options.Hostnames), discoveredHostnames);
         var hostsFilePath = options.HostsFilePath ?? HostsFileManager.DefaultPath();
         HostsUpdateResult? hostsUpdate = null;
 
@@ -292,7 +294,8 @@ internal static class WetRunRunner
             Steps: results,
             SkippedCutoverSteps: skippedCutover,
             DiscoveredHostnames: discoveredHostnames,
-            Error: failureError);
+            Error: failureError,
+            WildcardDomains: wildcardDomains);
     }
 
     internal static (WetRunRecord Record, HostsUpdateResult HostsUpdate) ApplyHosts(
@@ -834,6 +837,37 @@ internal static class WetRunRunner
     {
         using var stream = File.OpenRead(filePath);
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    internal static IReadOnlyList<string> ConfiguredDomains(Session session)
+    {
+        if (!session.Inputs.TryGetValue("recovery_domains", out var raw) ||
+            string.IsNullOrWhiteSpace(raw) || raw.Trim() == "null")
+            return [];
+
+        if (Session.ValidateInput("domain-list", false, raw) is { } error)
+            throw new InvalidDataException($"Invalid recovery_domains: {error}");
+
+        var parsed = JsonSerializer.Deserialize<string[]>(raw) ?? [];
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in parsed)
+        {
+            var trimmed = entry?.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed)) continue;
+            var lower = trimmed.ToLowerInvariant();
+            if (seen.Add(lower)) normalized.Add(lower);
+        }
+        return normalized;
+    }
+
+    internal static IReadOnlyList<string> ConfiguredWildcardDomains(Session session) =>
+        ConfiguredDomains(session).Where(HostsFileManager.IsWildcardDomain).ToArray();
+
+    internal static IReadOnlyList<string> ConfiguredHostnames(Session session, IReadOnlyList<string>? explicitHostnames = null)
+    {
+        var savedConcrete = ConfiguredDomains(session).Where(d => !HostsFileManager.IsWildcardDomain(d)).ToArray();
+        return MergeHostnames(explicitHostnames, savedConcrete);
     }
 
     private static IReadOnlyList<string> MergeHostnames(

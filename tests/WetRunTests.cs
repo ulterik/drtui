@@ -198,9 +198,19 @@ public class WetRunTests
                  "--region", "ash",
                  "--size", "cpx31",
                  "--image", "debian-12",
+                 "--set", """recovery_domains=["saved.acme.example","APP.acme.example","*.acme.example"]""",
                  "--draft-root", draftRoot],
                 env,
                 toolExists: _ => true);
+
+            // Dry-run test (`drtui test --dry-run`) should surface both concrete and wildcard domains
+            var dryTest = await PilotLightCli.RunAsync(
+                ["test", CoolifyPlan, "--dry-run", "--draft-root", draftRoot],
+                env,
+                toolExists: _ => true);
+            Assert.Equal(0, dryTest.ExitCode);
+            Assert.Contains("saved.acme.example", dryTest.Output);
+            Assert.Contains("*.acme.example", dryTest.Output);
 
             // Wet-run preview (--dry-run)
             var preview = await PilotLightCli.RunAsync(
@@ -221,11 +231,16 @@ public class WetRunTests
             {
                 Assert.True(previewJson.RootElement.GetProperty("ready").GetBoolean());
                 Assert.Equal("wet-run-dry-run", previewJson.RootElement.GetProperty("mode").GetString());
+                Assert.Equal(new[] { "saved.acme.example", "app.acme.example" },
+                    previewJson.RootElement.GetProperty("hosts").EnumerateArray().Select(host => host.GetString()));
+                Assert.Equal(new[] { "*.acme.example" },
+                    previewJson.RootElement.GetProperty("wildcardDomains").EnumerateArray().Select(host => host.GetString()));
             }
 
             // Live wet run via `drtui test --wet-run`
             var wetRun = await PilotLightCli.RunAsync(
                 ["test", CoolifyPlan, "--wet-run",
+                 "--host", "explicit.acme.example",
                  "--set", "coolify_state_uri=s3://backups/state.tar.zst",
                  "--set", $"coolify_state_sha256={stateHash}",
                  "--set", "recovery_manifest_uri=s3://backups/manifest.json",
@@ -244,12 +259,21 @@ public class WetRunTests
                 Assert.True(wetJson.RootElement.GetProperty("ok").GetBoolean());
                 Assert.Equal("203.0.113.99", wetJson.RootElement.GetProperty("instance").GetProperty("ip").GetString());
                 Assert.True(wetJson.RootElement.GetProperty("hostsUpdate").GetProperty("applied").GetBoolean());
+                Assert.Equal(new[] { "*.acme.example" },
+                    wetJson.RootElement.GetProperty("wildcardDomains").EnumerateArray().Select(host => host.GetString()));
             }
 
-            // Hosts file should now point discovered manifest hostnames to 203.0.113.99
+            // Hosts file should point concrete hostnames to 203.0.113.99 and never write a literal wildcard entry
             var hostsText = File.ReadAllText(hostsPath);
             Assert.Contains("203.0.113.99 app.acme.example", hostsText);
             Assert.Contains("203.0.113.99 api.acme.example", hostsText);
+            Assert.Contains("203.0.113.99 saved.acme.example", hostsText);
+            Assert.Contains("203.0.113.99 explicit.acme.example", hostsText);
+            Assert.DoesNotContain("*.acme.example", hostsText);
+            Assert.Equal(1, hostsText.Split('\n').Count(line => line == "203.0.113.99 app.acme.example"));
+            var record = WetRunState.Load("coolify-s3-cloudflare", stateRoot)!;
+            Assert.Equal(new[] { "explicit.acme.example", "saved.acme.example", "app.acme.example", "api.acme.example" },
+                record.Hostnames);
 
             // Status should report the active wet run
             var status = await PilotLightCli.RunAsync(
@@ -343,18 +367,20 @@ public class WetRunTests
         // 3. Keep hosting provider hetzner? Enter (Yes)
         // 4. Keep Cloudflare account? Enter (Yes)
         // 5. Keep DNS zone? Enter (Yes)
-        // 6. Keep coolify_state_uri? Enter (Yes)
-        // 7. Keep recovery_manifest_uri? Enter (Yes)
-        // 8. Keep target_region? Enter (Yes)
-        // 9. Keep target_size? Enter (Yes)
-        // 10. Keep target_image? Enter (Yes)
-        // 11. Start wet run now? Enter (Yes)
-        // 12. Have you finished testing the remote standby instance? Enter (Yes)
-        // 13. Tear down the standby instance and revert local hosts file now? Enter (Yes)
+        // 6. Discover recovery domains now? Enter (No)
+        // 7. Keep coolify_state_uri? Enter (Yes)
+        // 8. Keep recovery_manifest_uri? Enter (Yes)
+        // 9. Keep target_region? Enter (Yes)
+        // 10. Keep target_size? Enter (Yes)
+        // 11. Keep target_image? Enter (Yes)
+        // 12. Start wet run now? Enter (Yes)
+        // 13. Have you finished testing the remote standby instance? Enter (Yes)
+        // 14. Tear down the standby instance and revert local hosts file now? Enter (Yes)
         var keys = new[]
         {
             ConsoleKey.Enter,
             ConsoleKey.DownArrow, ConsoleKey.DownArrow, ConsoleKey.DownArrow, ConsoleKey.Enter,
+            ConsoleKey.Enter,
             ConsoleKey.Enter,
             ConsoleKey.Enter,
             ConsoleKey.Enter,

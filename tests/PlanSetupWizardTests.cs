@@ -14,6 +14,43 @@ public class PlanSetupWizardTests
     private static Session Example() => new(PlanLoader.Load(
         Path.Combine(Root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml")));
 
+    [Theory]
+    [InlineData("""["app.example.com","API.example.com"]""", true)]
+    [InlineData("""["*.example.com","*.sub.example.com"]""", true)]
+    [InlineData("[]", true)]
+    [InlineData("""["*.com"]""", false)]
+    [InlineData("""["*.*.example.com"]""", false)]
+    [InlineData("""["https://app.example.com"]""", false)]
+    [InlineData("""["bad host\n1.2.3.4 evil.com"]""", false)]
+    [InlineData("[123]", false)]
+    public void RecoveryDomainSetupValidatesHostnamesAndWildcardDomains(string value, bool valid)
+    {
+        var session = Example();
+        var field = PlanSetup.From(session, session.Check(_ => true)).Inputs.Single(item => item.Label == "recovery_domains");
+        Assert.Equal(valid, PlanSetupWizard.ValidateField(session, field, value) is null);
+    }
+
+    [Fact]
+    public void SavedDomainsSurviveDraftReloadAndOlderDraftsReceiveTheNewOptionalField()
+    {
+        var session = Example();
+        session.Inputs["recovery_domains"] = """["APP.example.com","app.example.com","*.example.com","api.example.com"]""";
+        var path = Path.Combine(Path.GetTempPath(), $"drtui-domains-{Guid.NewGuid():N}.yaml");
+        try
+        {
+            File.WriteAllText(path, PlanStorage.Export(session));
+            var reloaded = new Session(PlanLoader.Load(path));
+            Assert.Equal(new[] { "app.example.com", "*.example.com", "api.example.com" }, WetRunRunner.ConfiguredDomains(reloaded));
+            Assert.Equal(new[] { "app.example.com", "api.example.com" }, WetRunRunner.ConfiguredHostnames(reloaded));
+            Assert.Equal(new[] { "*.example.com" }, WetRunRunner.ConfiguredWildcardDomains(reloaded));
+            reloaded.Plan.Inputs.Remove("recovery_domains");
+            PilotLightCli.SyncInputPhases(session.Plan, reloaded.Plan);
+            Assert.NotNull(reloaded.Plan.Inputs["recovery_domains"]);
+            Assert.False((bool)reloaded.Plan.Inputs["recovery_domains"]!["required"]!);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public void WizardPrioritizesMissingHostingToolsInputsWithoutRequiringCloudflareApiToken()
     {

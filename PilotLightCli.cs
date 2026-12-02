@@ -172,6 +172,8 @@ internal static class PilotLightCli
 
     internal static void SyncInputPhases(Plan sourcePlan, Plan draftPlan)
     {
+        if (sourcePlan.Inputs["recovery_domains"] is { } domains && draftPlan.Inputs["recovery_domains"] is null)
+            draftPlan.Inputs["recovery_domains"] = domains.DeepClone();
         foreach (var (name, sourceDef) in sourcePlan.Inputs)
         {
             if (sourceDef?["phase"] is { } phase && draftPlan.Inputs[name] is JsonObject draftDef && draftDef["phase"] is null)
@@ -329,6 +331,9 @@ internal static class PilotLightCli
         var planId = (string?)session.Plan.Metadata["id"] ?? "";
         var effectiveStateRoot = options.StateRoot ?? (options.DraftRoot is not null ? Path.Combine(options.DraftRoot, "wet-runs") : null);
         var activeWetRun = !string.IsNullOrWhiteSpace(planId) ? WetRunState.Load(planId, effectiveStateRoot) : null;
+        var domainsValid = checks.FirstOrDefault(c => c.Label == "input recovery_domains")?.Error is null;
+        var configuredDomains = domainsValid ? WetRunRunner.ConfiguredHostnames(session) : [];
+        var wildcardDomains = domainsValid ? WetRunRunner.ConfiguredWildcardDomains(session) : [];
 
         if (options.Json)
         {
@@ -342,6 +347,8 @@ internal static class PilotLightCli
                 draft = draftPath,
                 ready,
                 liveExecution = false,
+                domains = configuredDomains,
+                wildcardDomains,
                 activeWetRun = activeWetRun is null ? null : new
                 {
                     instanceId = activeWetRun.InstanceId,
@@ -372,6 +379,11 @@ internal static class PilotLightCli
             $"Tools:     {(missingTools.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", missingTools.Select(t => t.Label[4..]))})")}",
             $"Auth:      {(missingAuth.Length == 0 ? "OK" : $"MISSING ({string.Join(", ", missingAuth.Select(a => a.Label[12..]))})")}"
         };
+        if (configuredDomains.Count > 0 || wildcardDomains.Count > 0)
+        {
+            var allDomains = configuredDomains.Concat(wildcardDomains);
+            lines.Add($"Domains:   {string.Join(", ", allDomains)}");
+        }
         if (activeWetRun is not null)
         {
             lines.Add($"Wet Run:   ACTIVE ({activeWetRun.InstanceName} @ {activeWetRun.InstanceIp}; run 'drtui teardown' to clean up)");
@@ -437,6 +449,10 @@ internal static class PilotLightCli
 
         var ok = missingSetup.Length == 0;
         var mode = "dry-run";
+        var domainsValid = checks.FirstOrDefault(c => c.Label == "input recovery_domains")?.Error is null;
+        var configuredDomains = domainsValid ? WetRunRunner.ConfiguredHostnames(session, options.Hosts) : [];
+        var wildcardDomains = domainsValid ? WetRunRunner.ConfiguredWildcardDomains(session) : [];
+
         if (options.Json)
         {
             return new CliResult(JsonSerializer.Serialize(new
@@ -448,6 +464,8 @@ internal static class PilotLightCli
                 ok,
                 missingSetup = missingSetup.Select(t => t.Label),
                 notes = compatibility.Select(c => c.Error),
+                domains = configuredDomains,
+                wildcardDomains,
                 stepsExecuted = steps.Length,
                 steps
             }), ok ? 0 : 1);
@@ -471,6 +489,12 @@ internal static class PilotLightCli
             var txSuffix = step.transaction is not null ? $" [tx:{step.transaction}]" : "";
             lines.Add($"  {index + 1}. [OK] {step.id} ({step.uses}){txSuffix}");
         }
+        if (configuredDomains.Count > 0)
+            lines.Add($"Recovery domains (local hosts target): {string.Join(", ", configuredDomains)}");
+        if (wildcardDomains.Count > 0)
+            lines.Add($"Wildcard domains (not written directly to hosts file; map concrete subdomains via manifest or --host): {string.Join(", ", wildcardDomains)}");
+        if (configuredDomains.Count == 0 && wildcardDomains.Count == 0)
+            lines.Add("Recovery domains: none configured (run setup -> Recovery domains to discover via cf, or pass --host during wet-run)");
         foreach (var note in compatibility)
             lines.Add("Note: " + note.Error);
         lines.Add($"PASS: {steps.Length} step(s) validated in dry-run (no infrastructure or DNS changed).");
@@ -519,6 +543,9 @@ internal static class PilotLightCli
             var compatibility = checks.Where(c =>
                 c.Label.StartsWith("target compatibility ", StringComparison.Ordinal) && c.Error is not null).ToArray();
             var ready = missingAll.Length == 0 && compatibility.Length == 0;
+            var domainsValid = checks.FirstOrDefault(c => c.Label == "input recovery_domains")?.Error is null;
+            var configuredHosts = domainsValid ? WetRunRunner.ConfiguredHostnames(session, options.Hosts) : [];
+            var wildcardDomains = domainsValid ? WetRunRunner.ConfiguredWildcardDomains(session) : [];
 
             if (options.Json)
             {
@@ -533,7 +560,8 @@ internal static class PilotLightCli
                     steps = wetStepIds,
                     skippedCutoverSteps = skippedCutover,
                     hostsFile = options.HostsFile ?? HostsFileManager.DefaultPath(),
-                    hosts = options.Hosts
+                    hosts = configuredHosts,
+                    wildcardDomains
                 }), ready ? 0 : 1);
             }
 
@@ -550,6 +578,12 @@ internal static class PilotLightCli
                 $"  Public cutover steps skipped ({skippedCutover.Length}): {string.Join(", ", skippedCutover)}",
                 $"  Local hosts file target: {options.HostsFile ?? HostsFileManager.DefaultPath()}"
             };
+            if (configuredHosts.Count > 0)
+                previewLines.Add($"  Configured hostnames (manifest hostnames added during execution): {string.Join(", ", configuredHosts)}");
+            else
+                previewLines.Add("  Configured hostnames: none (manifest routes or --host will be used during execution)");
+            if (wildcardDomains.Count > 0)
+                previewLines.Add($"  Wildcard domains (not written directly to hosts file; map concrete subdomains via manifest or --host): {string.Join(", ", wildcardDomains)}");
             return new CliResult(string.Join(Environment.NewLine, previewLines), 0);
         }
 
@@ -592,6 +626,7 @@ internal static class PilotLightCli
                     hostnames = result.HostsUpdate.Hostnames,
                     error = result.HostsUpdate.Error
                 },
+                wildcardDomains = result.WildcardDomains ?? [],
                 steps = result.Steps.Select(s => new { s.Id, s.Name, s.Uses, s.Success, s.Detail }),
                 skippedCutoverSteps = result.SkippedCutoverSteps
             }), result.Success ? 0 : 1);
@@ -620,6 +655,8 @@ internal static class PilotLightCli
                 lines.Add($"Local hosts file updated ({result.HostsUpdate.Path}): {string.Join(", ", result.HostsUpdate.Hostnames)} -> {result.HostsUpdate.IpAddress}");
             else if (result.HostsUpdate is { Applied: false, Error: not null })
                 lines.Add($"Warning — hosts file not updated: {result.HostsUpdate.Error}");
+            if (result.WildcardDomains is { Count: > 0 })
+                lines.Add($"Wildcard domains (not written directly to hosts file; map concrete subdomains via manifest or --host): {string.Join(", ", result.WildcardDomains)}");
             lines.Add("Test your spun-up remote instance now (production DNS was NOT changed).");
             lines.Add("When confirmed, run 'drtui teardown' (or 'drtui test --teardown') to destroy the instance and revert your hosts file.");
         }
@@ -704,6 +741,9 @@ internal static class PilotLightCli
         if (options.DryRun)
         {
             var ready = missingAll.Length == 0 && compatibility.Length == 0;
+            var domainsValid = checks.FirstOrDefault(c => c.Label == "input recovery_domains")?.Error is null;
+            var configuredDomains = domainsValid ? WetRunRunner.ConfiguredHostnames(session, options.Hosts) : [];
+            var wildcardDomains = domainsValid ? WetRunRunner.ConfiguredWildcardDomains(session) : [];
             if (options.Json)
             {
                 return new CliResult(JsonSerializer.Serialize(new
@@ -714,6 +754,8 @@ internal static class PilotLightCli
                     ready,
                     missing = missingAll.Select(t => t.Label),
                     compatibility = compatibility.Select(c => c.Error),
+                    domains = configuredDomains,
+                    wildcardDomains,
                     steps = orderedIds
                 }), ready ? 0 : 1);
             }
@@ -723,7 +765,13 @@ internal static class PilotLightCli
                 var reasons = missingAll.Select(t => t.Label).Concat(compatibility.Select(c => c.Error!));
                 return new CliResult("Failover dry-run blocked: " + string.Join(", ", reasons), 1);
             }
-            return new CliResult($"Failover dry-run ready: {orderedIds.Length} step(s) validated ({string.Join(" -> ", orderedIds)}).", 0);
+            var summary = $"Failover dry-run ready: {orderedIds.Length} step(s) validated ({string.Join(" -> ", orderedIds)}).";
+            if (configuredDomains.Count > 0 || wildcardDomains.Count > 0)
+            {
+                var all = configuredDomains.Concat(wildcardDomains);
+                summary += $"{Environment.NewLine}Recovery domains: {string.Join(", ", all)}";
+            }
+            return new CliResult(summary, 0);
         }
 
         if (environment.FailoverError is { } localError)

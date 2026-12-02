@@ -76,6 +76,10 @@ inputs:
     description: Exact zone ID containing the hostname routes to snapshot and replace.
     required: true
     pattern: '^[a-fA-F0-9]{32}$'
+  recovery_domains:
+    type: domain-list
+    description: Optional hostnames and wildcard domains (e.g. *.example.com) selected through cf DNS discovery during setup; concrete hostnames are merged with manifest routes and --host arguments for local wet-run hosts entries.
+    required: false
 
 # requiredClis describes local prerequisites, not remote binaries or auto-install commands.
 # Cloudflare owns the recovery secrets and R2 backups; S3 is an API, not an AWS dependency.

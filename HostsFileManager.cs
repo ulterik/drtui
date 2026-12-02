@@ -55,6 +55,32 @@ internal static class HostsFileManager
         return null;
     }
 
+    internal static bool IsWildcardDomain(string? domain) =>
+        !string.IsNullOrWhiteSpace(domain) && domain.Trim().StartsWith("*.", StringComparison.Ordinal);
+
+    internal static string? ValidateDomainEntry(string? domain)
+    {
+        if (string.IsNullOrWhiteSpace(domain)) return "Domain is required.";
+        var trimmed = domain.Trim();
+        if (trimmed.StartsWith("*.", StringComparison.Ordinal))
+        {
+            var baseDomain = trimmed[2..];
+            if (trimmed.Length > 253 || !baseDomain.Contains('.') || ValidateHostname(baseDomain) is not null)
+                return $"Invalid wildcard domain '{trimmed}'.";
+            return null;
+        }
+        return ValidateHostname(trimmed);
+    }
+
+    internal static bool MatchesWildcard(string hostname, string wildcardDomain)
+    {
+        if (!IsWildcardDomain(wildcardDomain) || string.IsNullOrWhiteSpace(hostname)) return false;
+        var suffix = wildcardDomain.Trim()[1..]; // ".example.com"
+        var normalized = hostname.Trim().TrimEnd('.');
+        return normalized.Length > suffix.Length &&
+               normalized.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static HostsUpdateResult Apply(
         string planId,
         string ipAddress,
