@@ -245,17 +245,26 @@ internal sealed class CloudflareAccounts(
     }
 
     internal async Task<IReadOnlyList<CloudflareR2Object>> DiscoverR2ObjectsAsync(string accountId, string bucketName,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        await DiscoverR2ObjectsAsync(accountId, bucketName, perPage: null, cancellationToken);
+
+    internal async Task<IReadOnlyList<CloudflareR2Object>> DiscoverR2ObjectsAsync(string accountId, string bucketName,
+        int? perPage, CancellationToken cancellationToken = default)
     {
         ValidateR2AccountId(accountId);
         if (string.IsNullOrWhiteSpace(bucketName) || bucketName.Any(char.IsControl))
             throw new InvalidDataException("Select a valid R2 bucket before discovering its objects.");
-        var result = await RunWithAccountAsync(["r2", "objects", "list", "--bucket-name", bucketName],
-            cancellationToken, accountId);
+        var arguments = new List<string> { "r2", "buckets", "objects", "list", "--bucket-name", bucketName };
+        if (perPage is > 0)
+        {
+            arguments.Add("--per-page");
+            arguments.Add(perPage.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        var result = await RunWithAccountAsync(arguments, cancellationToken, accountId);
         if (result.ExitCode != 0)
             throw new InvalidDataException("cf R2 object discovery failed. Check CLI authentication, network access, and object-read permissions for the selected account and bucket.");
         using var document = ParseR2Json(result.Output, "objects");
-        if (HasTruncatedCollection(document.RootElement))
+        if (perPage is null && HasTruncatedCollection(document.RootElement))
             throw new InvalidDataException("cf returned a partial R2 object list. Use manual entry or retry after narrowing the bucket contents.");
         var objects = ReadCollection(document.RootElement, "objects", "object");
         var discovered = new List<CloudflareR2Object>();
@@ -271,6 +280,31 @@ internal sealed class CloudflareAccounts(
         }
         return discovered.OrderBy(item => item.Key, StringComparer.OrdinalIgnoreCase)
             .ThenBy(item => item.Key, StringComparer.Ordinal).ToArray();
+    }
+
+    internal async Task<(int BucketCount, string? SampledBucket)> VerifyR2AccessAsync(
+        string accountId,
+        string? targetBucket = null,
+        CancellationToken cancellationToken = default)
+    {
+        var buckets = await DiscoverR2BucketsAsync(accountId, cancellationToken);
+        if (buckets.Count == 0)
+            return (0, null);
+
+        string bucketToCheck;
+        if (!string.IsNullOrWhiteSpace(targetBucket))
+        {
+            if (!buckets.Any(b => string.Equals(b.Name, targetBucket, StringComparison.Ordinal)))
+                throw new InvalidDataException($"Configured R2 bucket '{targetBucket}' was not found in the selected Cloudflare account.");
+            bucketToCheck = targetBucket;
+        }
+        else
+        {
+            bucketToCheck = buckets[0].Name;
+        }
+
+        await DiscoverR2ObjectsAsync(accountId, bucketToCheck, perPage: 1, cancellationToken);
+        return (buckets.Count, bucketToCheck);
     }
 
     private static void ValidateR2AccountId(string accountId)

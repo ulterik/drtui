@@ -174,14 +174,19 @@ public class WetRunTests
             if (start.FileName == "hcloud" && start.ArgumentList.Contains("delete"))
                 return Task.FromResult(new SetupCommandResult(0, "Server 4242 deleted"));
 
-            // Simulate R2 object downloads writing to --file <dest>
-            var fileIdx = start.ArgumentList.IndexOf("--file");
-            if (fileIdx >= 0 && fileIdx + 1 < start.ArgumentList.Count)
+            // Simulate R2 object downloads via `cf r2 buckets objects get <key> --bucket-name <bucket>`
+            if (start.ArgumentList.Contains("objects") && start.ArgumentList.Contains("get"))
             {
-                var dest = start.ArgumentList[fileIdx + 1];
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.WriteAllText(dest, dest.EndsWith("recovery-manifest.json", StringComparison.Ordinal) ? manifestContent : stateContent);
-                return Task.FromResult(new SetupCommandResult(0, "ok"));
+                var isManifest = start.ArgumentList.Any(a => a.EndsWith("manifest.json", StringComparison.Ordinal));
+                return Task.FromResult(new SetupCommandResult(0, isManifest ? manifestContent : stateContent));
+            }
+
+            if (start.ArgumentList.Contains("r2") && start.ArgumentList.Contains("buckets") && start.ArgumentList.Contains("list"))
+            {
+                return Task.FromResult(new SetupCommandResult(0,
+                    start.ArgumentList.Contains("objects")
+                        ? """[{"key":"manifest.json"}]"""
+                        : """{"buckets":[{"name":"backups"}]}"""));
             }
 
             return Task.FromResult(new SetupCommandResult(0, "ok"));
@@ -207,10 +212,23 @@ public class WetRunTests
             var dryTest = await PilotLightCli.RunAsync(
                 ["test", CoolifyPlan, "--dry-run", "--draft-root", draftRoot],
                 env,
-                toolExists: _ => true);
+                toolExists: _ => true,
+                runCommand: FakeRun);
             Assert.Equal(0, dryTest.ExitCode);
             Assert.Contains("saved.acme.example", dryTest.Output);
             Assert.Contains("*.acme.example", dryTest.Output);
+            Assert.Contains("R2 storage preflight: OK", dryTest.Output);
+
+            // If R2 object discovery fails, dry-run must trip and fail instead of silently passing
+            var failedR2DryTest = await PilotLightCli.RunAsync(
+                ["test", CoolifyPlan, "--dry-run", "--draft-root", draftRoot],
+                env,
+                toolExists: _ => true,
+                runCommand: (start, _, _, _) => Task.FromResult(new SetupCommandResult(
+                    start.ArgumentList.Contains("objects") ? 1 : 0,
+                    start.ArgumentList.Contains("objects") ? "unknown command" : """{"buckets":[{"name":"backups"}]}""")));
+            Assert.Equal(1, failedR2DryTest.ExitCode);
+            Assert.Contains("R2 object discovery failed", failedR2DryTest.Output);
 
             // Wet-run preview (--dry-run)
             var preview = await PilotLightCli.RunAsync(
@@ -351,12 +369,10 @@ public class WetRunTests
                 destroyed = true;
                 return Task.FromResult(new SetupCommandResult(0, "deleted"));
             }
-            var fileIdx = start.ArgumentList.IndexOf("--file");
-            if (fileIdx >= 0 && fileIdx + 1 < start.ArgumentList.Count)
+            if (start.ArgumentList.Contains("objects") && start.ArgumentList.Contains("get"))
             {
-                var dest = start.ArgumentList[fileIdx + 1];
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.WriteAllText(dest, dest.EndsWith("recovery-manifest.json", StringComparison.Ordinal) ? manifestContent : stateContent);
+                var isManifest = start.ArgumentList.Any(a => a.EndsWith("manifest.json", StringComparison.Ordinal));
+                return Task.FromResult(new SetupCommandResult(0, isManifest ? manifestContent : stateContent));
             }
             return Task.FromResult(new SetupCommandResult(0, "ok"));
         }

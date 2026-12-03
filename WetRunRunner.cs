@@ -45,6 +45,12 @@ internal sealed record WetRunTeardownResult(
     string? Error,
     IReadOnlyList<string> Log);
 
+internal sealed record R2PreflightResult(
+    bool Checked,
+    bool Ok,
+    string Detail,
+    string? Error = null);
+
 internal static class WetRunRunner
 {
     private static readonly HashSet<string> CutoverActions = new(StringComparer.OrdinalIgnoreCase)
@@ -94,6 +100,13 @@ internal static class WetRunRunner
 
     internal static bool IsPublicCutoverStep(Plan plan, JsonNode step)
     {
+        if (plan.IsLayered)
+        {
+            var stepId = (string?)step["id"] ?? "";
+            if (plan.LayerOfStep(stepId) is { } layer)
+                return layer.IsCutover;
+        }
+
         var uses = (string?)step["uses"] ?? "";
         var slash = uses.IndexOf('/');
         var providerName = slash > 0 ? uses[..slash] : uses;
@@ -567,13 +580,19 @@ internal static class WetRunRunner
         var (bucket, key) = ParseS3Uri(uri);
         var destination = Path.Combine(workDir, "coolify-state.archive");
 
-        var start = CloudflareAccounts.Command(["r2", "object", "get", $"{bucket}/{key}", "--file", destination],
+        var start = CloudflareAccounts.Command(["r2", "buckets", "objects", "get", key, "--bucket-name", bucket],
             string.IsNullOrWhiteSpace(accountId) ? null : accountId);
         var res = await runCommand(start, null, "r2 download state", cancellationToken);
         if (res.ExitCode != 0)
             return new WetRunStepResult(stepId, name, uses, false, $"R2 download failed (exit {res.ExitCode})");
 
-        if (File.Exists(destination) && !string.IsNullOrWhiteSpace(expectedSha))
+        if (!File.Exists(destination) && !string.IsNullOrEmpty(res.Output))
+            File.WriteAllText(destination, res.Output, new UTF8Encoding(false));
+
+        if (!File.Exists(destination))
+            return new WetRunStepResult(stepId, name, uses, false, $"R2 download for {uri} produced no content.");
+
+        if (!string.IsNullOrWhiteSpace(expectedSha))
         {
             var actual = ComputeSha256(destination);
             if (!string.Equals(actual, expectedSha, StringComparison.OrdinalIgnoreCase))
@@ -596,11 +615,14 @@ internal static class WetRunRunner
         var (bucket, key) = ParseS3Uri(uri);
         var destination = Path.Combine(workDir, "recovery-manifest.json");
 
-        var start = CloudflareAccounts.Command(["r2", "object", "get", $"{bucket}/{key}", "--file", destination],
+        var start = CloudflareAccounts.Command(["r2", "buckets", "objects", "get", key, "--bucket-name", bucket, "--text"],
             string.IsNullOrWhiteSpace(accountId) ? null : accountId);
         var res = await runCommand(start, null, "r2 download manifest", cancellationToken);
         if (res.ExitCode != 0)
             return new WetRunStepResult(stepId, name, uses, false, $"Manifest download failed (exit {res.ExitCode})");
+
+        if (!File.Exists(destination) && !string.IsNullOrWhiteSpace(res.Output))
+            File.WriteAllText(destination, res.Output, new UTF8Encoding(false));
 
         string? manifestJson = null;
         if (File.Exists(destination))
@@ -613,10 +635,6 @@ internal static class WetRunRunner
                         $"SHA-256 mismatch for {uri}: expected {expectedSha}, got {actual}");
             }
             manifestJson = File.ReadAllText(destination);
-        }
-        else if (!string.IsNullOrWhiteSpace(res.Output) && res.Output.TrimStart().StartsWith('{'))
-        {
-            manifestJson = res.Output;
         }
 
         var parsedWorkloads = new List<JsonObject>();
@@ -837,6 +855,51 @@ internal static class WetRunRunner
     {
         using var stream = File.OpenRead(filePath);
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    internal static async Task<R2PreflightResult> VerifyR2PreflightAsync(
+        Session session,
+        CloudflareAccounts? cloudflareAccounts = null,
+        Func<ProcessStartInfo, string?, string, CancellationToken, Task<SetupCommandResult>>? runCommand = null,
+        CancellationToken cancellationToken = default)
+    {
+        var usesR2 = session.Plan.Inputs["r2_endpoint"] is not null ||
+            session.Plan.Steps.Any(step => ((string?)step?["uses"]) is "s3/downloadBlob" or "s3/readRecoveryManifest");
+        if (!usesR2)
+            return new R2PreflightResult(false, true, "Not applicable");
+
+        var accountId = ReadStringInput(session, "cloudflare_account_id");
+        if (Session.ValidateCloudflareAccountId(accountId) is not null)
+            return new R2PreflightResult(false, true, "Account not configured");
+
+        string? targetBucket = null;
+        foreach (var uriInput in new[] { "coolify_state_uri", "recovery_manifest_uri" })
+        {
+            var uri = ReadStringInput(session, uriInput);
+            if (!string.IsNullOrWhiteSpace(uri) && uri.StartsWith("s3://", StringComparison.OrdinalIgnoreCase))
+            {
+                try { targetBucket = ParseS3Uri(uri).Bucket; break; }
+                catch (InvalidDataException) { }
+            }
+        }
+
+        var accounts = cloudflareAccounts ?? (runCommand is not null
+            ? new CloudflareAccounts((args, ct) => runCommand(CloudflareAccounts.Command(args, accountId), null, "cf", ct))
+            : new CloudflareAccounts());
+
+        try
+        {
+            var (bucketCount, sampledBucket) = await accounts.VerifyR2AccessAsync(accountId, targetBucket, cancellationToken);
+            var detail = bucketCount == 0
+                ? "0 R2 bucket(s) found in account"
+                : $"{bucketCount} R2 bucket(s) accessible; object listing verified on '{sampledBucket}'";
+            return new R2PreflightResult(true, true, detail);
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or
+            System.ComponentModel.Win32Exception or OperationCanceledException)
+        {
+            return new R2PreflightResult(true, false, error.Message, error.Message);
+        }
     }
 
     internal static IReadOnlyList<string> ConfiguredDomains(Session session)

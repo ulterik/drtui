@@ -30,6 +30,7 @@
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
     <Content Include="schemas/drp.schema.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="schemas/drp.v1alpha2.schema.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="schemas/recovery-manifest.schema.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="examples/**/*.yaml" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

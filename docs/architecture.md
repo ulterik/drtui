@@ -44,7 +44,8 @@ drtui/
 |-- tests/                          .NET unit tests
 |-- api/proto/provider/v1/          Proposed out-of-process RPC protocol
 |-- schemas/
-|   |-- drp.schema.json             Plan validation
+|   |-- drp.schema.json             Plan validation (v1alpha1 flat DAG)
+|   |-- drp.v1alpha2.schema.json    Layered plan validation (v1alpha2 backup/restore layers)
 |   `-- plugin.schema.json          Provider manifest schema
 |-- examples/                       Reference YAML plans
 |-- plugins/proxmoxpbs/             PBS provider manifest and design notes

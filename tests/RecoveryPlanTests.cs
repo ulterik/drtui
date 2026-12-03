@@ -11,6 +11,60 @@ public class RecoveryPlanTests
     private static Plan Example => PlanLoader.Load(Path.Combine(Root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml"));
 
     [Fact]
+    public void LayeredV1Alpha2PlanEnforcesCanonicalLayerOrderAndNoBackwardDependencies()
+    {
+        var plan = Example;
+        Assert.Equal("drtui.io/v1alpha2", plan.ApiVersion);
+        Assert.True(plan.IsLayered);
+        Assert.Equal(Plan.CanonicalLayerOrder, plan.Layers.Select(l => l.Id));
+        Assert.NotEmpty(plan.BackupSteps);
+        Assert.True(plan.Layers.Single(l => l.Id == "edge").IsCutover);
+        Assert.All(plan.Layers.Where(l => l.Id != "edge"), l => Assert.False(l.IsCutover));
+
+        // Out-of-order layers (workloads before data) must be rejected
+        var swapped = plan.Document.DeepClone().AsObject();
+        var layers = swapped["layers"]!.AsArray();
+        var dataLayer = layers[3]!.DeepClone();
+        var workloadsLayer = layers[4]!.DeepClone();
+        layers[3] = workloadsLayer;
+        layers[4] = dataLayer;
+        var outOfOrderPath = Path.Combine(Path.GetTempPath(), $"drtui-layer-order-{Guid.NewGuid():N}.yaml");
+        try
+        {
+            File.WriteAllText(outOfOrderPath, swapped.ToJsonString());
+            var error = Assert.Throws<InvalidDataException>(() => PlanLoader.Load(outOfOrderPath));
+            Assert.Contains("canonical order", error.Message);
+        }
+        finally { File.Delete(outOfOrderPath); }
+
+        // A data restore step depending on a later workloads step must be rejected
+        var backward = plan.Document.DeepClone().AsObject();
+        backward["layers"]![3]!["restore"]!["steps"]![0]!["needs"] = new JsonArray("deploy_services");
+        var backwardPath = Path.Combine(Path.GetTempPath(), $"drtui-layer-dep-{Guid.NewGuid():N}.yaml");
+        try
+        {
+            File.WriteAllText(backwardPath, backward.ToJsonString());
+            var error = Assert.Throws<InvalidDataException>(() => PlanLoader.Load(backwardPath));
+            Assert.Contains("later layer", error.Message);
+        }
+        finally { File.Delete(backwardPath); }
+    }
+
+    [Fact]
+    public async Task BackupDryRunPreviewsLayeredBackupStepsInOrder()
+    {
+        var draftRoot = Path.Combine(Path.GetTempPath(), $"drtui-backup-draft-{Guid.NewGuid():N}");
+        var result = await PilotLightCli.RunAsync(
+            ["backup", Path.Combine(Root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml"), "--dry-run", "--draft-root", draftRoot],
+            DrEnvironment.FromValue("LOCAL"));
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("Layered backup preview: coolify-s3-cloudflare (drtui.io/v1alpha2)", result.Output);
+        Assert.Contains("[trust] backup_initialize_secrets", result.Output);
+        Assert.Contains("[data] backup_databases", result.Output);
+        Assert.Contains("[edge] snapshot_edge_routes", result.Output);
+    }
+
+    [Fact]
     public void ExplicitCliRequirementsAreGenericDeduplicatedAndReplaceSourceInference()
     {
         var plan = new Plan(JsonNode.Parse("""

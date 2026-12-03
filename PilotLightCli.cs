@@ -28,6 +28,7 @@ internal static class PilotLightCli
         {
             "init" => await RunInitAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "status" => RunStatus(rest, environment, toolExists, readEnvironment, defaultPlanPath),
+            "backup" => RunBackup(rest, environment, toolExists, readEnvironment, defaultPlanPath),
             "test" => await RunTestAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath, runCommand),
             "wet-run" => await RunWetRunAsync(rest, environment, toolExists, readEnvironment, defaultPlanPath, runCommand),
             "teardown" => await RunTeardownAsync(rest, defaultPlanPath, runCommand),
@@ -45,6 +46,7 @@ internal static class PilotLightCli
           drtui drill [plan]                Same as above: guided stage-by-stage DR drill
           drtui init [plan] [options]       Configure pilot-light settings (interactive or flags)
           drtui status [plan] [options]     Check readiness of pilot-light config, tools, and auth
+          drtui backup [plan] [options]     Preview (--dry-run) layered backup steps (v1alpha2 plans)
           drtui test [plan] [options]       Interactive DR test, --dry-run, --wet-run, or --teardown
           drtui wet-run [plan] [options]    Start backup instance, restore data, update local hosts file
           drtui teardown [plan] [options]   Destroy active wet-run instance and revert local hosts file
@@ -444,7 +446,8 @@ internal static class PilotLightCli
             var uses = (string?)step["uses"] ?? "";
             var name = (string?)step["name"] ?? id;
             var tx = (string?)step["transaction"];
-            return new { id, name, uses, transaction = tx, status = "dry-run-ok" };
+            var layer = session.Plan.LayerOfStep(id)?.Id;
+            return new { id, name, uses, transaction = tx, layer, status = "dry-run-ok" };
         }).ToArray();
 
         var ok = missingSetup.Length == 0;
@@ -452,6 +455,12 @@ internal static class PilotLightCli
         var domainsValid = checks.FirstOrDefault(c => c.Label == "input recovery_domains")?.Error is null;
         var configuredDomains = domainsValid ? WetRunRunner.ConfiguredHostnames(session, options.Hosts) : [];
         var wildcardDomains = domainsValid ? WetRunRunner.ConfiguredWildcardDomains(session) : [];
+        R2PreflightResult? r2Preflight = null;
+        if (ok && (toolExists is null || runCommand is not null))
+        {
+            r2Preflight = await WetRunRunner.VerifyR2PreflightAsync(session, runCommand: runCommand);
+            if (r2Preflight.Checked && !r2Preflight.Ok) ok = false;
+        }
 
         if (options.Json)
         {
@@ -466,6 +475,7 @@ internal static class PilotLightCli
                 notes = compatibility.Select(c => c.Error),
                 domains = configuredDomains,
                 wildcardDomains,
+                r2Preflight = r2Preflight is { Checked: true } ? new { r2Preflight.Ok, r2Preflight.Detail, r2Preflight.Error } : null,
                 stepsExecuted = steps.Length,
                 steps
             }), ok ? 0 : 1);
@@ -476,18 +486,24 @@ internal static class PilotLightCli
             $"Pilot-light test ({mode}): {(string?)session.Plan.Metadata["id"]}" +
                 (options.ToStep is not null ? $" (up to '{options.ToStep}')" : "")
         };
-        if (!ok)
+        if (missingSetup.Length > 0)
         {
-            if (missingSetup.Length > 0)
-                lines.Add("Blocked — missing setup: " + string.Join(", ", missingSetup.Select(t => t.Label)));
+            lines.Add("Blocked — missing setup: " + string.Join(", ", missingSetup.Select(t => t.Label)));
             return new CliResult(string.Join(Environment.NewLine, lines), 1);
         }
 
         for (var index = 0; index < steps.Length; index++)
         {
             var step = steps[index];
+            var layerPrefix = step.layer is not null ? $"[{step.layer}] " : "";
             var txSuffix = step.transaction is not null ? $" [tx:{step.transaction}]" : "";
-            lines.Add($"  {index + 1}. [OK] {step.id} ({step.uses}){txSuffix}");
+            lines.Add($"  {index + 1}. [OK] {layerPrefix}{step.id} ({step.uses}){txSuffix}");
+        }
+        if (r2Preflight is { Checked: true })
+        {
+            lines.Add(r2Preflight.Ok
+                ? $"R2 storage preflight: OK ({r2Preflight.Detail})"
+                : $"R2 storage preflight: FAIL — {r2Preflight.Error ?? r2Preflight.Detail}");
         }
         if (configuredDomains.Count > 0)
             lines.Add($"Recovery domains (local hosts target): {string.Join(", ", configuredDomains)}");
@@ -497,8 +513,10 @@ internal static class PilotLightCli
             lines.Add("Recovery domains: none configured (run setup -> Recovery domains to discover via cf, or pass --host during wet-run)");
         foreach (var note in compatibility)
             lines.Add("Note: " + note.Error);
-        lines.Add($"PASS: {steps.Length} step(s) validated in dry-run (no infrastructure or DNS changed).");
-        return new CliResult(string.Join(Environment.NewLine, lines), 0);
+        lines.Add(ok
+            ? $"PASS: {steps.Length} step(s) validated in dry-run (no infrastructure or DNS changed)."
+            : "FAIL: Dry-run preflight failed.");
+        return new CliResult(string.Join(Environment.NewLine, lines), ok ? 0 : 1);
     }
 
     private static async Task<CliResult> RunWetRunAsync(
@@ -546,6 +564,12 @@ internal static class PilotLightCli
             var domainsValid = checks.FirstOrDefault(c => c.Label == "input recovery_domains")?.Error is null;
             var configuredHosts = domainsValid ? WetRunRunner.ConfiguredHostnames(session, options.Hosts) : [];
             var wildcardDomains = domainsValid ? WetRunRunner.ConfiguredWildcardDomains(session) : [];
+            R2PreflightResult? r2Preflight = null;
+            if (ready && (toolExists is null || runCommand is not null))
+            {
+                r2Preflight = await WetRunRunner.VerifyR2PreflightAsync(session, runCommand: runCommand);
+                if (r2Preflight.Checked && !r2Preflight.Ok) ready = false;
+            }
 
             if (options.Json)
             {
@@ -557,6 +581,7 @@ internal static class PilotLightCli
                     ready,
                     missing = missingAll.Select(t => t.Label),
                     compatibility = compatibility.Select(c => c.Error),
+                    r2Preflight = r2Preflight is { Checked: true } ? new { r2Preflight.Ok, r2Preflight.Detail, r2Preflight.Error } : null,
                     steps = wetStepIds,
                     skippedCutoverSteps = skippedCutover,
                     hostsFile = options.HostsFile ?? HostsFileManager.DefaultPath(),
@@ -568,6 +593,8 @@ internal static class PilotLightCli
             if (!ready)
             {
                 var reasons = missingAll.Select(t => t.Label).Concat(compatibility.Select(c => c.Error!));
+                if (r2Preflight is { Checked: true, Ok: false })
+                    reasons = reasons.Append(r2Preflight.Error ?? r2Preflight.Detail);
                 return new CliResult("Wet run preview blocked: " + string.Join(", ", reasons), 1);
             }
 
@@ -578,6 +605,8 @@ internal static class PilotLightCli
                 $"  Public cutover steps skipped ({skippedCutover.Length}): {string.Join(", ", skippedCutover)}",
                 $"  Local hosts file target: {options.HostsFile ?? HostsFileManager.DefaultPath()}"
             };
+            if (r2Preflight is { Checked: true })
+                previewLines.Add($"  R2 storage preflight: OK ({r2Preflight.Detail})");
             if (configuredHosts.Count > 0)
                 previewLines.Add($"  Configured hostnames (manifest hostnames added during execution): {string.Join(", ", configuredHosts)}");
             else
@@ -719,6 +748,68 @@ internal static class PilotLightCli
             : $"FAIL: {teardown.Error}");
 
         return new CliResult(string.Join(Environment.NewLine, lines), teardown.Success ? 0 : 1);
+    }
+
+    private static CliResult RunBackup(
+        string[] args,
+        DrEnvironment environment,
+        Func<string, bool>? toolExists,
+        Func<string, string?>? readEnvironment,
+        string? defaultPlanPath)
+    {
+        var options = Parse(args);
+        var (session, _, _) = LoadSession(options.PlanPath, options.DraftRoot, defaultPlanPath);
+        ApplyOptions(session, options);
+
+        var backupSteps = session.Plan.BackupSteps;
+        if (backupSteps.Count == 0)
+            return FormatError(options.Json, "This plan does not declare layered backup steps (requires apiVersion: drtui.io/v1alpha2 with layer backup definitions).");
+
+        var orderedIds = PlanLoader.ValidateDependencies(backupSteps);
+        var stepMap = backupSteps.ToDictionary(step => (string)step!["id"]!, step => step!, StringComparer.Ordinal);
+        var steps = orderedIds.Select(id =>
+        {
+            var step = stepMap[id];
+            return new
+            {
+                id,
+                name = (string?)step["name"] ?? id,
+                uses = (string?)step["uses"] ?? "",
+                layer = session.Plan.LayerOfStep(id, backup: true)?.Id
+            };
+        }).ToArray();
+
+        if (options.DryRun)
+        {
+            if (options.Json)
+            {
+                return new CliResult(JsonSerializer.Serialize(new
+                {
+                    mode = "backup-dry-run",
+                    environment = environment.State.ToString().ToUpperInvariant(),
+                    plan = (string?)session.Plan.Metadata["id"],
+                    apiVersion = session.Plan.ApiVersion,
+                    ok = true,
+                    stepsCount = steps.Length,
+                    steps
+                }), 0);
+            }
+
+            var lines = new List<string>
+            {
+                $"Layered backup preview: {(string?)session.Plan.Metadata["id"]} ({session.Plan.ApiVersion})"
+            };
+            for (var i = 0; i < steps.Length; i++)
+            {
+                var step = steps[i];
+                var layerPrefix = step.layer is not null ? $"[{step.layer}] " : "";
+                lines.Add($"  {i + 1}. [OK] {layerPrefix}{step.id} ({step.uses}) — {step.name}");
+            }
+            lines.Add($"PASS: {steps.Length} backup step(s) validated across {session.Plan.Layers.Count(l => l.BackupSteps.Count > 0)} layer(s).");
+            return new CliResult(string.Join(Environment.NewLine, lines), 0);
+        }
+
+        return FormatError(options.Json, "DR_ERR_05: Provider host not implemented; live backup execution is unavailable.");
     }
 
     private static CliResult RunFailover(

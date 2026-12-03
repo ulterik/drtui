@@ -473,10 +473,10 @@ public class InteractiveStartupTests
                     authenticated = true, tokenValid = true,
                     accounts = new[] { new { id = accountId, name = "Recovery account" } }
                 })),
+                "r2" when arguments.Count > 2 && arguments[2] == "objects" => new SetupCommandResult(0,
+                    """{"objects":[{"key":"recovery/coolify-state.tar.zst"}]}"""),
                 "r2" when arguments[1] == "buckets" => new SetupCommandResult(0,
                     """{"buckets":[{"name":"coolify-backups"}]}"""),
-                "r2" => new SetupCommandResult(0,
-                    """{"objects":[{"key":"recovery/coolify-state.tar.zst"}]}"""),
                 _ => throw new InvalidOperationException("Unexpected command.")
             });
         });
@@ -496,7 +496,7 @@ public class InteractiveStartupTests
             JsonSerializer.Deserialize<string>(session.Inputs["coolify_state_uri"]));
         Assert.Equal(2, calls.Count(arguments => arguments.SequenceEqual(["r2", "buckets", "list"])));
         Assert.Contains(calls, arguments => arguments.SequenceEqual(
-            ["r2", "objects", "list", "--bucket-name", "coolify-backups"]));
+            ["r2", "buckets", "objects", "list", "--bucket-name", "coolify-backups"]));
     }
 
     [Fact]

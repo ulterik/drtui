@@ -13,24 +13,29 @@ public class GuidedDrTestTests
     private static string CoolifyPlan => Path.Combine(Root, "examples", "coolify-s3-cloudflare", "plan.drp.yaml");
 
     [Fact]
-    public void GroupRecoveryStepsOrganizesCoolifyPlanIntoFourReadablePhases()
+    public void GroupRecoveryStepsOrganizesLayeredCoolifyPlanIntoSixCanonicalLayers()
     {
         var plan = PlanLoader.Load(CoolifyPlan);
+        Assert.True(plan.IsLayered);
         var phases = GuidedDrTest.GroupRecoverySteps(plan);
 
-        Assert.Equal(4, phases.Count);
-        Assert.Equal("Phase 1: Secrets & Auth", phases[0].Title);
-        Assert.Equal("Phase 2: Standby Host", phases[1].Title);
-        Assert.Equal("Phase 3: Backup & Restore", phases[2].Title);
-        Assert.Equal("Phase 4: Apps & Traffic Cutover", phases[3].Title);
+        Assert.Equal(6, phases.Count);
+        Assert.Equal("Layer 0: Trust & Secrets", phases[0].Title);
+        Assert.Equal("Layer 1: Compute & Base OS", phases[1].Title);
+        Assert.Equal("Layer 2: Platform Runtime", phases[2].Title);
+        Assert.Equal("Layer 3: Data & State", phases[3].Title);
+        Assert.Equal("Layer 4: Workloads & Applications", phases[4].Title);
+        Assert.Equal("Layer 5: Edge & Routing", phases[5].Title);
         Assert.Contains(phases[0].Steps, s => s.Id == "initialize_secrets");
         Assert.Contains(phases[1].Steps, s => s.Id == "provision_target");
-        Assert.Contains(phases[2].Steps, s => s.Id == "restore_databases");
-        Assert.Contains(phases[3].Steps, s => s.Id == "verify_dns");
+        Assert.Contains(phases[2].Steps, s => s.Id == "bootstrap_runtime");
+        Assert.Contains(phases[3].Steps, s => s.Id == "restore_databases");
+        Assert.Contains(phases[4].Steps, s => s.Id == "deploy_services");
+        Assert.Contains(phases[5].Steps, s => s.Id == "verify_dns");
 
         var prefix = GuidedDrTest.GroupRecoverySteps(plan, "verify_target");
         Assert.Equal(2, prefix.Count);
-        Assert.Equal("Phase 2: Standby Host", prefix[1].Title);
+        Assert.Equal("Layer 1: Compute & Base OS", prefix[1].Title);
     }
 
     [Fact]
@@ -85,6 +90,10 @@ public class GuidedDrTestTests
                     new { id = "1".PadLeft(32, '0'), name = "*.acme.example", type = "A" },
                     new { id = "2".PadLeft(32, '0'), name = "app.acme.example", type = "CNAME" }
                 })));
+            if (arguments is ["r2", "buckets", "list", ..])
+                return Task.FromResult(new SetupCommandResult(0, """{"buckets":[{"name":"coolify-db-backups"}]}"""));
+            if (arguments is ["r2", "buckets", "objects", "list", ..])
+                return Task.FromResult(new SetupCommandResult(0, """[{"key":"backups/state.tar.zst"}]"""));
             throw new InvalidOperationException("Unexpected cf command: " + string.Join(' ', arguments));
         });
 
@@ -140,8 +149,9 @@ public class GuidedDrTestTests
             Assert.Contains("Stage 2/4: Connect Cloudflare & Backups", output);
             Assert.Contains("Stage 3/4: Configure Standby Target Sizing", output);
             Assert.Contains("Stage 4/4: Run Pilot-Light DR Test", output);
-            Assert.Contains("Phase 1: Secrets & Auth", output);
-            Assert.Contains("Phase 4: Apps & Traffic Cutover", output);
+            Assert.Contains("Layer 0: Trust & Secrets", output);
+            Assert.Contains("Layer 3: Data & State", output);
+            Assert.Contains("Layer 5: Edge & Routing", output);
             Assert.Contains("DR TEST PASSED", output);
             Assert.Contains("app.acme.example", output);
             Assert.Contains("*.acme.example", output);

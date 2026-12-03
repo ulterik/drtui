@@ -63,7 +63,7 @@ internal static class PlanStorage
             else if (vault.AuthMethod == "aws-cli-profile")
             {
                 config["region"] = vault.Region;
-                var initialize = document["steps"]!.AsArray()
+                var initialize = new Plan(document).Steps
                     .First(step => (string?)step?["uses"] == name + "/initialize");
                 initialize!["with"]!["authConfig"]!["parameters"]!["profile"] = vault.Profile;
             }

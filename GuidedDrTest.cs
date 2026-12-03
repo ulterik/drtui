@@ -191,6 +191,26 @@ internal static class GuidedDrTest
         var ordered = PilotLightCli.ResolveExecutionSteps(plan, toStep);
         var stepMap = plan.Steps.ToDictionary(step => (string)step!["id"]!, step => step!, StringComparer.Ordinal);
 
+        if (plan.IsLayered)
+        {
+            var orderedSet = new HashSet<string>(ordered, StringComparer.Ordinal);
+            var groups = new List<RecoveryPhaseGroup>();
+            foreach (var layer in plan.Layers)
+            {
+                var layerSteps = new List<(string Id, string Name, string Uses, string? Transaction)>();
+                foreach (var id in ordered)
+                {
+                    if (!orderedSet.Contains(id)) continue;
+                    if (plan.LayerOfStep(id)?.Id != layer.Id) continue;
+                    var step = stepMap[id];
+                    layerSteps.Add((id, (string?)step["name"] ?? id, (string?)step["uses"] ?? "", (string?)step["transaction"]));
+                }
+                if (layerSteps.Count > 0)
+                    groups.Add(new RecoveryPhaseGroup($"Layer {layer.Order}: {layer.Name}", layerSteps));
+            }
+            return groups;
+        }
+
         var buckets = new (string Title, List<(string Id, string Name, string Uses, string? Transaction)> Steps)[]
         {
             ("Phase 1: Secrets & Auth", []),
@@ -333,12 +353,32 @@ internal static class GuidedDrTest
             }
         }
 
+        var r2Preflight = await WetRunRunner.VerifyR2PreflightAsync(session, cloudflareAccounts, runCommand);
+        if (r2Preflight.Checked)
+        {
+            if (!r2Preflight.Ok)
+            {
+                AnsiConsole.MarkupLine($"\n[red]✗ R2 backup & object discovery failed:[/] {Markup.Escape(r2Preflight.Error ?? r2Preflight.Detail)}");
+                AnsiConsole.Write(new Panel(
+                    $"[red bold]DR TEST FAILED[/] — R2 object discovery check failed during dry-run.\n" +
+                    $"[grey]Error:[/] {Markup.Escape(r2Preflight.Error ?? r2Preflight.Detail)}\n" +
+                    $"[grey]Saved config:[/] {Markup.Escape(draftPath)}")
+                    .Border(BoxBorder.Rounded)
+                    .BorderColor(Color.Red));
+                return 1;
+            }
+            AnsiConsole.MarkupLine($"\n[bold aqua]Storage Preflight[/]");
+            AnsiConsole.MarkupLine($"  [green]✓[/] R2 backup & object discovery [grey]({Markup.Escape(r2Preflight.Detail)})[/]");
+        }
+
         var concreteDomains = WetRunRunner.ConfiguredHostnames(session);
         var wildcardDomains = WetRunRunner.ConfiguredWildcardDomains(session);
         var summaryLines = new List<string>
         {
             $"[green bold]DR TEST PASSED[/] — validated {totalSteps} step(s) across {phases.Count} phase(s) in dry-run."
         };
+        if (r2Preflight.Checked)
+            summaryLines.Add($"[grey]R2 storage:[/] [green]{Markup.Escape(r2Preflight.Detail)}[/]");
         if (concreteDomains.Count > 0)
             summaryLines.Add($"[grey]Recovery domains (hosts file):[/] [white]{Markup.Escape(string.Join(", ", concreteDomains))}[/]");
         if (wildcardDomains.Count > 0)

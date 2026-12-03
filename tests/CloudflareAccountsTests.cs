@@ -230,10 +230,10 @@ public class CloudflareAccountsTests
             calls.Add(arguments.ToArray());
             return Task.FromResult(arguments[0] switch
             {
+                "r2" when arguments.Count > 2 && arguments[2] == "objects" => new SetupCommandResult(0,
+                    """{"objects":[{"key":"recovery/manifest.json"},{"key":"recovery/state.tar.zst"}],"truncated":false}"""),
                 "r2" when arguments[1] == "buckets" => new SetupCommandResult(0,
                     """{"buckets":[{"name":"coolify-backups"},{"name":"database-backups"}]}"""),
-                "r2" => new SetupCommandResult(0,
-                    """{"objects":[{"key":"recovery/manifest.json"},{"key":"recovery/state.tar.zst"}],"truncated":false}"""),
                 _ => throw new InvalidOperationException("Unexpected command.")
             });
         });
@@ -244,7 +244,7 @@ public class CloudflareAccountsTests
         Assert.Equal(new[] { "coolify-backups", "database-backups" }, buckets.Select(bucket => bucket.Name));
         Assert.Equal(new[] { "recovery/manifest.json", "recovery/state.tar.zst" }, objects.Select(item => item.Key));
         Assert.Equal(new[] { "r2", "buckets", "list" }, calls[0]);
-        Assert.Equal(new[] { "r2", "objects", "list", "--bucket-name", "coolify-backups" }, calls[1]);
+        Assert.Equal(new[] { "r2", "buckets", "objects", "list", "--bucket-name", "coolify-backups" }, calls[1]);
     }
 
     [Fact]

@@ -11,7 +11,7 @@ try
         var planArg = argsList.Length > 1 ? argsList[1] : null;
         return await GuidedDrTest.RunAsync(environment, planArg);
     }
-    if (first is "init" or "status" or "test" or "wet-run" or "teardown" or "failover" or "rollback" or "help" or "--help" or "-h")
+    if (first is "init" or "status" or "backup" or "test" or "wet-run" or "teardown" or "failover" or "rollback" or "help" or "--help" or "-h")
     {
         var result = await PilotLightCli.RunAsync(argsList, environment);
         if (!string.IsNullOrEmpty(result.Output)) Console.WriteLine(result.Output);
