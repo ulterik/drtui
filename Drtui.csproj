@@ -25,7 +25,7 @@
   <ItemGroup>
     <PackageReference Include="Spectre.Console" Version="0.53.0" />
     <PackageReference Include="YamlDotNet" Version="16.3.0" />
-    <PackageReference Include="JsonSchema.Net" Version="7.3.2" />
+    <PackageReference Include="JsonSchema.Net" Version="7.4.0" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
